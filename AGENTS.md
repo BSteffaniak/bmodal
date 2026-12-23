@@ -33,6 +33,10 @@ neutral names (`example.com`, `orders`, `ap-abcdefghABCDEFGH123456`).
   documented in `starter.toml` and the README, not a constant.
 - NEVER hardcode a key binding or a key hint. Every key is an `Action` in
   `bmodal_app::keymap`; hints and help read the resolved keymap.
+- Everything on screen is a pane (`bmodal_app::panes`): panels of one BMUX
+  `PanelLayout`, with chrome drawn and driven by `PanelLayoutComponent`. A
+  view paints only the body it is given. Never draw a fixed panel; only
+  dialogs float over the panes.
 - Every write goes through `App::ask` (TUI) or `Context::confirm` (CLI):
   read-only refuses it, protected environments need their name typed.
 - NEVER test a write against a real workspace. Tests use a closed local port.

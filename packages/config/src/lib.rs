@@ -146,6 +146,17 @@ pub fn user_config_path() -> Result<PathBuf, ConfigError> {
         .ok_or(ConfigError::NoConfigDir)
 }
 
+/// The file bmodal remembers things in between runs
+/// (`~/.local/state/bmodal/state.toml`).
+#[must_use]
+pub fn state_path() -> Option<PathBuf> {
+    std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".local").join("state")))
+        .map(|dir| dir.join("bmodal").join("state.toml"))
+}
+
 /// Write [`STARTER`] to the user config file unless there is one. Returns its
 /// path and whether it was written.
 ///

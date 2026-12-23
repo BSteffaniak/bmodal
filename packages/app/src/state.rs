@@ -1,5 +1,6 @@
 //! What the TUI knows. Changed only by `update`, drawn by `view`.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use bmodal_client::format::{Offset, parse_span};
@@ -10,6 +11,7 @@ use bmodal_client::models::{
 use bmodal_client::{Client, MAX_STATS_WINDOW};
 use bmodal_config::{Config, LoadOptions, Target};
 use bmodal_theme::{Theme, Tone};
+use bmux_keyboard::KeyStroke;
 use bmux_tui::geometry::Rect;
 
 use crate::TuiError;
@@ -17,6 +19,7 @@ use crate::field::TextField;
 use crate::keymap::{Action, Keymap, Scope};
 use crate::logs_view::LogView;
 use crate::output::Output;
+use crate::panes::{PaneId, Panes};
 
 /// Windows [`Action::Window`] goes through, besides the configured one.
 const WINDOWS: [&str; 3] = ["1h", "24h", "7d"];
@@ -112,16 +115,6 @@ impl Tab {
     }
 }
 
-/// Which list has the keyboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Pane {
-    /// The screen's list.
-    #[default]
-    Main,
-    /// The selection's details.
-    Detail,
-}
-
 /// A position in a list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Cursor {
@@ -158,8 +151,6 @@ impl Cursor {
 pub struct Screen {
     /// What rows must contain.
     pub filter: TextField,
-    /// Where in the list.
-    pub cursor: Cursor,
     /// The selected row's id, to find it again after a reload.
     pub selected: Option<String>,
 }
@@ -173,15 +164,6 @@ pub struct AppDetail {
     pub functions: Load<Vec<FunctionStats>>,
     /// Its deployments.
     pub deployments: Load<Vec<Deployment>>,
-}
-
-/// A selectable row of an app's details.
-#[derive(Debug, Clone, Copy)]
-pub enum DetailRow<'a> {
-    /// A function.
-    Function(&'a FunctionStats),
-    /// A deployment.
-    Deployment(&'a Deployment),
 }
 
 /// Failure counts of every function, filled in app by app.
@@ -273,6 +255,8 @@ pub enum Modal {
     Help(Cursor),
     /// Pick an environment.
     Envs(Cursor),
+    /// Show or hide panes.
+    Layout(Cursor),
     /// Confirm a write.
     Confirm {
         /// What.
@@ -284,20 +268,13 @@ pub enum Modal {
     },
 }
 
-/// Something opened over a screen.
+/// An open traceback.
 #[derive(Debug)]
-pub enum Page {
-    /// A log.
-    Logs(Box<LogView>),
-    /// A failed call's traceback.
-    Failure {
-        /// The call.
-        failure: Box<Failure>,
-        /// The function it was to.
-        stats: Box<FunctionStats>,
-        /// Scroll position; `selected` is the first line shown.
-        cursor: Cursor,
-    },
+pub struct Traceback {
+    /// The failed call.
+    pub failure: Failure,
+    /// The function it was to.
+    pub stats: FunctionStats,
 }
 
 /// What a click hits.
@@ -305,14 +282,10 @@ pub enum Page {
 pub enum Hit {
     /// Run an action (a key hint, a tab).
     Run(Action),
-    /// A row of the screen's list.
-    Main(usize),
-    /// A row of the details.
-    Detail(usize),
+    /// A row of a pane's list.
+    Row(PaneId, usize),
     /// A row of a menu.
     Menu(usize),
-    /// A line of a log.
-    LogLine(usize),
 }
 
 /// The TUI's state.
@@ -345,12 +318,16 @@ pub struct App {
     pub window: String,
     /// The screen.
     pub tab: Tab,
-    /// The list with the keyboard.
-    pub pane: Pane,
+    /// The pane with the keyboard.
+    pub pane: PaneId,
+    /// Where every pane is.
+    pub panes: Panes,
+    /// Where each pane is scrolled to (the log keeps its own).
+    pub cursors: [Cursor; PaneId::ALL.len()],
+    /// Keys pressed so far of a longer binding.
+    pub pending: Vec<KeyStroke>,
     /// Each screen's list.
     pub screens: [Screen; 3],
-    /// Where in the details.
-    pub detail_cursor: Cursor,
     /// Apps.
     pub apps: Load<Vec<ModalApp>>,
     /// Containers.
@@ -361,8 +338,12 @@ pub struct App {
     pub sweep: Sweep,
     /// The selected function's failed calls.
     pub calls: Option<(String, Load<FailureReport>)>,
-    /// What is open over the screen.
-    pub pages: Vec<Page>,
+    /// The open traceback.
+    pub traceback: Option<Traceback>,
+    /// Where the keyboard was before the log opened.
+    pub came_from: Option<PaneId>,
+    /// The open log.
+    pub log: Option<LogView>,
     /// What is on top.
     pub modal: Option<Modal>,
     /// Whether the filter box has the keyboard.
@@ -404,7 +385,6 @@ impl App {
         window_span(&config.ui.window).ok_or_else(|| TuiError::Window(config.ui.window.clone()))?;
         let screen = || Screen {
             filter: TextField::new("filter"),
-            cursor: Cursor::default(),
             selected: None,
         };
         Ok(Self {
@@ -422,15 +402,19 @@ impl App {
             overrides: Overrides::default(),
             options: None,
             tab: Tab::default(),
-            pane: Pane::default(),
+            pane: PaneId::Apps,
+            panes: Panes::default(),
+            cursors: [Cursor::default(); PaneId::ALL.len()],
+            pending: Vec::new(),
             screens: [screen(), screen(), screen()],
-            detail_cursor: Cursor::default(),
             apps: Load::default(),
             containers: Load::default(),
             detail: None,
             sweep: Sweep::default(),
             calls: None,
-            pages: Vec::new(),
+            traceback: None,
+            came_from: None,
+            log: None,
             modal: None,
             filtering: false,
             toast: None,
@@ -448,6 +432,26 @@ impl App {
         self.options = Some(options);
         self.overrides = overrides;
         self
+    }
+
+    /// Start with the panes where `file` says they were, and save there when
+    /// they change (`None`: do neither).
+    #[must_use]
+    pub fn remembering(mut self, file: Option<PathBuf>) -> Self {
+        if let Some(file) = file {
+            self.panes = Panes::load(file);
+        }
+        self
+    }
+
+    /// Where `pane` is scrolled to.
+    pub const fn cursor(&self, pane: PaneId) -> Cursor {
+        self.cursors[pane.index()]
+    }
+
+    /// Where `pane` is scrolled to, to change.
+    pub const fn cursor_mut(&mut self, pane: PaneId) -> &mut Cursor {
+        &mut self.cursors[pane.index()]
     }
 
     /// The current screen's list.
@@ -519,35 +523,38 @@ impl App {
     /// The selected app.
     pub fn selected_app(&self) -> Option<&ModalApp> {
         self.shown_apps()
-            .get(self.screens[Tab::Apps.index()].cursor.selected)
+            .get(self.cursor(PaneId::Apps).selected)
             .copied()
     }
 
     /// The selected failing function.
     pub fn selected_function(&self) -> Option<&FunctionStats> {
         self.shown_functions()
-            .get(self.screens[Tab::Failures.index()].cursor.selected)
+            .get(self.cursor(PaneId::Failures).selected)
             .copied()
     }
 
     /// The selected container.
     pub fn selected_container(&self) -> Option<&Container> {
         self.shown_containers()
-            .get(self.screens[Tab::Containers.index()].cursor.selected)
+            .get(self.cursor(PaneId::Containers).selected)
             .copied()
     }
 
-    /// The selectable rows of the selected app's details.
-    pub fn detail_rows(&self) -> Vec<DetailRow<'_>> {
-        let Some(detail) = &self.detail else {
-            return Vec::new();
-        };
-        let functions = detail.functions.data.iter().flatten();
-        let deployments = detail.deployments.data.iter().flatten();
-        functions
-            .map(DetailRow::Function)
-            .chain(deployments.map(DetailRow::Deployment))
-            .collect()
+    /// The selected app's functions.
+    pub fn functions(&self) -> &[FunctionStats] {
+        let detail = self.detail.as_ref();
+        detail
+            .and_then(|d| d.functions.data.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// The selected app's deployments.
+    pub fn deployments(&self) -> &[Deployment] {
+        let detail = self.detail.as_ref();
+        detail
+            .and_then(|d| d.deployments.data.as_deref())
+            .unwrap_or_default()
     }
 
     /// The failed calls found for the selected function.
@@ -558,12 +565,14 @@ impl App {
             .map_or(&[], |report| &report.failures)
     }
 
-    /// How many rows the details have.
-    pub fn detail_len(&self) -> usize {
-        match self.tab {
-            Tab::Apps => self.detail_rows().len(),
-            Tab::Failures => self.failures().len(),
-            Tab::Containers => 0,
+    /// How many rows a pane has (`usize::MAX` for text, which stops itself).
+    pub fn rows(&self, pane: PaneId) -> usize {
+        match pane {
+            PaneId::Functions => self.functions().len(),
+            PaneId::Deployments => self.deployments().len(),
+            PaneId::Calls => self.failures().len(),
+            PaneId::Traceback | PaneId::Log => usize::MAX,
+            PaneId::Apps | PaneId::Failures | PaneId::Containers => self.row_ids().len(),
         }
     }
 
@@ -623,7 +632,7 @@ impl App {
     }
 
     /// Where keys are looked up now, most specific first.
-    pub fn scopes(&self) -> &'static [Scope] {
+    pub const fn scopes(&self) -> &'static [Scope] {
         match &self.modal {
             Some(Modal::Confirm {
                 expected: Some(_), ..
@@ -635,29 +644,15 @@ impl App {
         if self.filtering {
             return &[Scope::Input];
         }
-        match (self.pages.last(), self.tab) {
-            (Some(Page::Logs(_)), _) => &[Scope::Logs, Scope::Navigation, Scope::Global],
-            (Some(Page::Failure { .. }), _) | (None, Tab::Failures) => {
+        match self.pane {
+            PaneId::Apps | PaneId::Functions | PaneId::Deployments => {
+                &[Scope::Apps, Scope::Navigation, Scope::Global]
+            }
+            PaneId::Failures | PaneId::Calls | PaneId::Traceback => {
                 &[Scope::Failures, Scope::Navigation, Scope::Global]
             }
-            (None, Tab::Apps) => &[Scope::Apps, Scope::Navigation, Scope::Global],
-            (None, Tab::Containers) => &[Scope::Containers, Scope::Navigation, Scope::Global],
-        }
-    }
-
-    /// The open log.
-    pub fn log(&self) -> Option<&LogView> {
-        match self.pages.last() {
-            Some(Page::Logs(log)) => Some(log),
-            _ => None,
-        }
-    }
-
-    /// The open log, to change.
-    pub fn log_mut(&mut self) -> Option<&mut LogView> {
-        match self.pages.last_mut() {
-            Some(Page::Logs(log)) => Some(log),
-            _ => None,
+            PaneId::Containers => &[Scope::Containers, Scope::Navigation, Scope::Global],
+            PaneId::Log => &[Scope::Logs, Scope::Navigation, Scope::Global],
         }
     }
 
@@ -678,34 +673,33 @@ impl App {
             };
             (format!("{title} › {}", failure.call.id), scope)
         };
-        if let Some(Page::Failure { failure, stats, .. }) = self.pages.last() {
-            return Some(of_call(stats, failure));
-        }
-        match (self.tab, self.pane) {
-            (Tab::Apps, Pane::Detail)
-                if let Some(DetailRow::Function(f)) =
-                    self.detail_rows().get(self.detail_cursor.selected) =>
-            {
-                Some(of_function(f))
-            }
-            (Tab::Apps, _) => self
+        let row = self.cursor(self.pane).selected;
+        match self.pane {
+            PaneId::Functions => self.functions().get(row).map(of_function),
+            PaneId::Apps | PaneId::Deployments => self
                 .selected_app()
                 .map(|a| (a.name.clone(), LogScope::app(&a.id))),
-            (Tab::Failures, pane) => {
+            PaneId::Failures => self.selected_function().map(of_function),
+            PaneId::Calls => {
                 let function = self.selected_function()?;
-                let failure = self.failures().get(self.detail_cursor.selected);
-                Some(match failure {
-                    Some(failure) if pane == Pane::Detail => of_call(function, failure),
-                    _ => of_function(function),
-                })
+                let call = self.failures().get(row);
+                Some(call.map_or_else(|| of_function(function), |call| of_call(function, call)))
             }
-            (Tab::Containers, _) => self.selected_container().map(|c| {
+            PaneId::Traceback => self
+                .traceback
+                .as_ref()
+                .map(|t| of_call(&t.stats, &t.failure)),
+            PaneId::Containers => self.selected_container().map(|c| {
                 let scope = LogScope {
                     container_id: Some(c.id.clone()),
                     ..LogScope::app(&c.app_id)
                 };
                 (format!("{} › {}", c.app, c.id), scope)
             }),
+            PaneId::Log => self
+                .log
+                .as_ref()
+                .map(|l| (l.title.clone(), l.scope.clone())),
         }
     }
 }

@@ -9,6 +9,7 @@
 //! [keys.global]
 //! "ctrl+r" = "refresh"   # refresh is now ctrl+r (and r no longer is)
 //! w = ""                 # unbind w
+//! "ctrl+w m" = "pane-maximize"   # keys pressed one after the other
 //! ```
 
 use std::collections::BTreeMap;
@@ -123,6 +124,27 @@ actions! {
     Browse => Global, "browse", "dashboard", "Open the app in Modal's dashboard", ["o"];
     Theme => Global, "theme", "theme", "Next theme, for this session", ["shift+t"];
     Back => Global, "back", "back", "Go back, or clear the filter", ["escape", "backspace"];
+    NextPane => Global, "next-pane", "pane", "Go to the next pane", ["tab"];
+    PreviousPane => Global, "previous-pane", "previous pane", "Go to the previous pane", ["shift+tab"];
+    PaneLayout => Global, "pane-layout", "layout", "Show or hide panes", ["ctrl+w r"];
+    PaneMaximize => Global, "pane-maximize", "maximize", "Maximize or restore the pane", ["ctrl+w o"];
+    PaneMinimize => Global, "pane-minimize", "minimize", "Minimize or restore the pane", ["ctrl+w z"];
+    PaneClose => Global, "pane-close", "close", "Close the pane", ["ctrl+w c"];
+    PaneMoveLeft => Global, "pane-move-left", "move left", "Swap the pane with the one to its left", ["ctrl+w H"];
+    PaneMoveDown => Global, "pane-move-down", "move down", "Swap the pane with the one below", ["ctrl+w J"];
+    PaneMoveUp => Global, "pane-move-up", "move up", "Swap the pane with the one above", ["ctrl+w K"];
+    PaneMoveRight => Global, "pane-move-right", "move right", "Swap the pane with the one to its right", ["ctrl+w L"];
+    PaneWider => Global, "pane-wider", "wider", "Widen the pane", ["ctrl+w >"];
+    PaneNarrower => Global, "pane-narrower", "narrower", "Narrow the pane", ["ctrl+w <"];
+    PaneTaller => Global, "pane-taller", "taller", "Make the pane taller", ["ctrl+w +"];
+    PaneShorter => Global, "pane-shorter", "shorter", "Make the pane shorter", ["ctrl+w -"];
+    PaneReset => Global, "pane-reset", "reset", "Put every pane back", ["ctrl+w ="];
+    PaneNextTab => Global, "pane-next-tab", "next tab", "Show the next pane stacked here", ["ctrl+w t"];
+    PanePreviousTab => Global, "pane-previous-tab", "previous tab", "Show the previous pane stacked here", ["ctrl+w T"];
+    PaneLeft => Global, "pane-left", "go left", "Go to the pane to the left", ["ctrl+w h"];
+    PaneDown => Global, "pane-down", "go down", "Go to the pane below", ["ctrl+w j"];
+    PaneUp => Global, "pane-up", "go up", "Go to the pane above", ["ctrl+w k"];
+    PaneRight => Global, "pane-right", "go right", "Go to the pane to the right", ["ctrl+w l"];
     Up => Navigation, "up", "up", "Move up", ["k", "up"];
     Down => Navigation, "down", "down", "Move down", ["j", "down"];
     PageUp => Navigation, "page-up", "page up", "Move up a page", ["ctrl+u", "page_up"];
@@ -130,7 +152,6 @@ actions! {
     Top => Navigation, "top", "top", "Go to the top", ["g", "home"];
     Bottom => Navigation, "bottom", "bottom", "Go to the bottom", ["shift+g", "end"];
     Open => Navigation, "open", "open", "Open the selection", ["enter"];
-    SwitchPane => Navigation, "switch-pane", "pane", "Move between the list and its details", ["tab"];
     AppLogs => Apps, "logs", "logs", "Open the app's or function's log", ["l"];
     StopApp => Apps, "stop", "stop app", "Stop the app for good", ["shift+x"];
     RollBack => Apps, "roll-back", "roll back", "Redeploy the selected deployment", ["shift+r"];
@@ -189,7 +210,18 @@ pub enum KeymapError {
 #[derive(Debug, Clone)]
 pub struct Keymap {
     /// In help order; the first key of an action is the one hints show.
-    bindings: Vec<(KeyStroke, String, Action)>,
+    bindings: Vec<(Vec<KeyStroke>, String, Action)>,
+}
+
+/// What keys pressed one after the other mean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Match {
+    /// This.
+    Action(Action),
+    /// The start of something longer.
+    Prefix,
+    /// Nothing.
+    None,
 }
 
 impl Keymap {
@@ -202,7 +234,7 @@ impl Keymap {
     /// * [`KeymapError`] if a scope, action or key does not exist
     pub fn new(keys: &BTreeMap<String, BTreeMap<String, String>>) -> Result<Self, KeymapError> {
         // (scope, key) → action, or `None` to unbind.
-        let mut custom: Vec<(Scope, KeyStroke, String, Option<Action>)> = Vec::new();
+        let mut custom: Vec<(Scope, Vec<KeyStroke>, String, Option<Action>)> = Vec::new();
         for (scope_name, table) in keys {
             let scope = Scope::ALL
                 .into_iter()
@@ -246,21 +278,46 @@ impl Keymap {
                     }
                 }
             }
-            bindings.extend(mine.into_iter().map(|c| (c.1, label(&c.2), action)));
+            bindings.extend(mine.into_iter().map(|c| (c.1.clone(), label(&c.2), action)));
         }
         Ok(Self { bindings })
     }
 
-    /// What `stroke` does in the first of `scopes` that binds it.
+    /// What `strokes` mean in `scopes`, the most specific first.
     #[must_use]
-    pub fn action(&self, stroke: KeyStroke, scopes: &[Scope]) -> Option<Action> {
-        let stroke = normalize(stroke);
-        scopes.iter().find_map(|scope| {
-            self.bindings
-                .iter()
-                .find(|(key, _, action)| action.scope() == *scope && *key == stroke)
-                .map(|(.., action)| *action)
-        })
+    pub fn find(&self, strokes: &[KeyStroke], scopes: &[Scope]) -> Match {
+        let strokes: Vec<KeyStroke> = strokes.iter().copied().map(normalize).collect();
+        let mut longer = false;
+        for scope in scopes {
+            for (keys, _, action) in &self.bindings {
+                if action.scope() != *scope || !keys.starts_with(&strokes) {
+                    continue;
+                }
+                if keys.len() == strokes.len() {
+                    return Match::Action(*action);
+                }
+                longer = true;
+            }
+        }
+        if longer { Match::Prefix } else { Match::None }
+    }
+
+    /// What can follow `strokes`: the rest of the keys, and what they do.
+    #[must_use]
+    pub fn following(&self, strokes: &[KeyStroke], scopes: &[Scope]) -> Vec<(String, Action)> {
+        let strokes: Vec<KeyStroke> = strokes.iter().copied().map(normalize).collect();
+        self.bindings
+            .iter()
+            .filter(|(keys, _, action)| {
+                scopes.contains(&action.scope())
+                    && keys.len() > strokes.len()
+                    && keys.starts_with(&strokes)
+            })
+            .map(|(_, label, action)| {
+                let rest: Vec<&str> = label.split(' ').skip(strokes.len()).collect();
+                (rest.join(" "), *action)
+            })
+            .collect()
     }
 
     /// The key to show for `action` (`None`: unbound).
@@ -290,8 +347,19 @@ impl Keymap {
     }
 }
 
-fn parse(key: &str) -> Result<KeyStroke, String> {
-    let key = key.trim();
+/// Keys pressed one after the other, separated by spaces.
+fn parse(keys: &str) -> Result<Vec<KeyStroke>, String> {
+    let strokes: Vec<KeyStroke> = keys
+        .split_whitespace()
+        .map(parse_one)
+        .collect::<Result<_, _>>()?;
+    if strokes.is_empty() {
+        return Err("it is empty".to_owned());
+    }
+    Ok(strokes)
+}
+
+fn parse_one(key: &str) -> Result<KeyStroke, String> {
     // A lone uppercase letter means it with shift.
     let mut chars = key.chars();
     let text = match (chars.next(), chars.next()) {
@@ -315,9 +383,13 @@ fn normalize(stroke: KeyStroke) -> KeyStroke {
     stroke
 }
 
-/// How a key is written in hints: `X` for `shift+x`, `^r` for `ctrl+r`.
-fn label(key: &str) -> String {
-    let key = key.trim().to_owned();
+/// How keys are written in hints: `X` for `shift+x`, `^r` for `ctrl+r`.
+fn label(keys: &str) -> String {
+    let labels: Vec<String> = keys.split_whitespace().map(label_one).collect();
+    labels.join(" ")
+}
+
+fn label_one(key: &str) -> String {
     if let Some(rest) = key.strip_prefix("shift+")
         && rest.len() == 1
     {
@@ -326,13 +398,13 @@ fn label(key: &str) -> String {
     if let Some(rest) = key.strip_prefix("ctrl+") {
         return format!("^{rest}");
     }
-    match key.as_str() {
+    match key {
         "escape" => "esc".to_owned(),
         "up" => "↑".to_owned(),
         "down" => "↓".to_owned(),
         "left" => "←".to_owned(),
         "right" => "→".to_owned(),
-        _ => key,
+        _ => key.to_owned(),
     }
 }
 
@@ -362,7 +434,8 @@ mod tests {
         for (i, (key, label, action)) in keymap.bindings.iter().enumerate() {
             for (other, _, second) in &keymap.bindings[i + 1..] {
                 assert!(
-                    key != other || action.scope() != second.scope(),
+                    // Neither the same keys, nor one hiding the other.
+                    key.iter().zip(other).any(|(a, b)| a != b) || action.scope() != second.scope(),
                     "{label} is both {action:?} and {second:?}"
                 );
             }
@@ -385,15 +458,18 @@ mod tests {
             KeyStroke::with_modifiers(KeyCode::Char('X'), shift),
             KeyStroke::with_modifiers(KeyCode::Char('x'), shift),
         ] {
-            assert_eq!(keymap.action(stroke, &scopes), Some(Action::StopApp));
+            assert_eq!(
+                keymap.find(&[stroke], &scopes),
+                Match::Action(Action::StopApp)
+            );
         }
         for stroke in [
             press('?'),
             KeyStroke::with_modifiers(KeyCode::Char('?'), shift),
         ] {
-            assert_eq!(keymap.action(stroke, &scopes), Some(Action::Help));
+            assert_eq!(keymap.find(&[stroke], &scopes), Match::Action(Action::Help));
         }
-        assert_eq!(keymap.action(press('x'), &scopes), None);
+        assert_eq!(keymap.find(&[press('x')], &scopes), Match::None);
     }
 
     #[test]
@@ -406,17 +482,41 @@ mod tests {
         ]))
         .unwrap();
         let global = [Scope::Global];
-        assert_eq!(keymap.action(press('r'), &global), None);
+        assert_eq!(keymap.find(&[press('r')], &global), Match::None);
         assert_eq!(keymap.key(Action::Refresh), Some("^r"));
-        assert_eq!(keymap.action(press('w'), &global), None);
+        assert_eq!(keymap.find(&[press('w')], &global), Match::None);
         assert_eq!(
-            keymap.action(press('Z'), &[Scope::Apps]),
-            Some(Action::StopApp)
+            keymap.find(&[press('Z')], &[Scope::Apps]),
+            Match::Action(Action::StopApp)
         );
-        assert_eq!(keymap.action(press('X'), &[Scope::Apps]), None);
+        assert_eq!(keymap.find(&[press('X')], &[Scope::Apps]), Match::None);
         // Taking q for help leaves quit its other key.
-        assert_eq!(keymap.action(press('q'), &global), Some(Action::Help));
+        assert_eq!(
+            keymap.find(&[press('q')], &global),
+            Match::Action(Action::Help)
+        );
         assert_eq!(keymap.key(Action::Quit), Some("^c"));
+    }
+
+    #[test]
+    fn keys_can_follow_each_other() {
+        let keymap = Keymap::new(&keys(&[("global", "ctrl+w m", "pane-maximize")])).unwrap();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let window = KeyStroke::with_modifiers(KeyCode::Char('w'), ctrl);
+        let global = [Scope::Global];
+        assert_eq!(keymap.find(&[window], &global), Match::Prefix);
+        let find = |c| keymap.find(&[window, press(c)], &global);
+        assert_eq!(find('m'), Match::Action(Action::PaneMaximize));
+        assert_eq!(find('o'), Match::None);
+        assert_eq!(find('L'), Match::Action(Action::PaneMoveRight));
+        assert_eq!(find('l'), Match::Action(Action::PaneRight));
+        assert_eq!(find('>'), Match::Action(Action::PaneWider));
+        assert_eq!(keymap.key(Action::PaneMaximize), Some("^w m"));
+        let following = keymap.following(&[window], &global);
+        assert!(following.contains(&("m".to_owned(), Action::PaneMaximize)));
     }
 
     #[test]

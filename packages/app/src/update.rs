@@ -10,15 +10,18 @@ use bmodal_theme::{Theme, Tone};
 use bmux_keyboard::{KeyCode, KeyStroke};
 use bmux_tui::event::{Event, FocusEvent, MouseButton, MouseEvent, MouseEventKind};
 use bmux_tui::geometry::Rect;
+use bmux_tui_components::panel_group::PanelGroupAxis;
+use bmux_tui_components::panel_layout::{Direction, PanelCommand};
 use bmux_tui_runtime::{SubscriptionKey, Update};
 
 use crate::field::{FieldOutcome, TextField};
-use crate::keymap::{Action, Keymap};
+use crate::keymap::{Action, Keymap, Match};
 use crate::logs_view::LogView;
 use crate::msg::Msg;
+use crate::panes::{PaneId, RESIZE};
 use crate::program::TICKS;
 use crate::state::{
-    App, AppDetail, Cursor, DetailRow, Hit, Load, Modal, Page, Pane, Sweep, Tab, Write, window_span,
+    App, AppDetail, Cursor, Hit, Load, Modal, Sweep, Tab, Traceback, Write, window_span,
 };
 use crate::{outside, tasks};
 
@@ -26,6 +29,9 @@ use crate::{outside, tasks};
 const WHEEL: isize = 3;
 /// Columns per sideways step.
 const SIDEWAYS: usize = 16;
+/// The directions panes are resized in.
+const ACROSS: Option<PanelGroupAxis> = Some(PanelGroupAxis::Horizontal);
+const DOWN: Option<PanelGroupAxis> = Some(PanelGroupAxis::Vertical);
 
 impl App {
     /// Handle terminal input.
@@ -44,8 +50,24 @@ impl App {
     }
 
     fn on_key(&mut self, stroke: KeyStroke) -> Update<Msg> {
-        if let Some(action) = self.keymap.action(stroke, self.scopes()) {
-            return self.run(action);
+        let waiting = !self.pending.is_empty();
+        self.pending.push(stroke);
+        match self.keymap.find(&self.pending, self.scopes()) {
+            Match::Action(action) => {
+                self.pending.clear();
+                return self.run(action);
+            }
+            Match::Prefix => return Update::redraw(),
+            Match::None => self.pending.clear(),
+        }
+        if waiting {
+            // Escape only gives up on the longer binding; anything else
+            // means what it usually does.
+            return if stroke.key == KeyCode::Escape {
+                Update::redraw()
+            } else {
+                Update::redraw().merge(self.on_key(stroke))
+            };
         }
         // Text boxes take whatever no action claims.
         let typed = match stroke.typed().key {
@@ -72,20 +94,23 @@ impl App {
     }
 
     /// The text box with the keyboard.
-    fn field(&mut self) -> Option<&mut TextField> {
-        match (&mut self.modal, self.pages.last_mut()) {
-            (
-                Some(Modal::Confirm {
+    const fn field(&mut self) -> Option<&mut TextField> {
+        if let Some(modal) = &mut self.modal {
+            return match modal {
+                Modal::Confirm {
                     expected: Some(_),
                     typed,
                     ..
-                }),
-                _,
-            ) => Some(typed),
-            (Some(_), _) => None,
-            _ if !self.filtering => None,
-            (None, Some(Page::Logs(log))) => Some(&mut log.filter),
-            (None, _) => Some(&mut self.screens[self.tab.index()].filter),
+                } => Some(typed),
+                _ => None,
+            };
+        }
+        if !self.filtering {
+            return None;
+        }
+        match (self.pane, &mut self.log) {
+            (PaneId::Log, Some(log)) => Some(&mut log.filter),
+            _ => Some(&mut self.screens[self.tab.index()].filter),
         }
     }
 
@@ -93,14 +118,37 @@ impl App {
         if self.modal.is_some() {
             return Update::redraw();
         }
-        if let Some(log) = self.log_mut() {
-            log.refilter();
-            return Update::redraw();
+        match (self.pane, &mut self.log) {
+            (PaneId::Log, Some(log)) => {
+                log.refilter();
+                Update::redraw()
+            }
+            _ => self.settle(),
         }
-        self.settle()
     }
 
     fn on_mouse(&mut self, mouse: &MouseEvent) -> Update<Msg> {
+        let had_keyboard = self.pane;
+        let mut update = Update::none();
+        // The panes come first: their borders, titles, tabs and dividers,
+        // and a press in one gives it the keyboard.
+        if self.modal.is_none() {
+            let event = Event::Mouse(*mouse);
+            let routed = crate::view::panes::component(self).event_at(&event, self.panes.body);
+            if routed.chrome_changed || routed.is_chrome() {
+                update = self.layout_changed();
+            }
+            if routed.is_chrome() {
+                return update;
+            }
+            if let (Some(pane), MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =
+                (routed.body().copied(), mouse.kind)
+            {
+                // Whatever is under the pointer scrolls.
+                let up = mouse.kind == MouseEventKind::ScrollUp;
+                return update.merge(self.move_in(pane, if up { -WHEEL } else { WHEEL }));
+            }
+        }
         let (x, y) = (mouse.position.x, mouse.position.y);
         let inside = |r: &Rect| x >= r.x && x < r.right() && y >= r.y && y < r.bottom();
         // Later regions are drawn on top.
@@ -110,23 +158,16 @@ impl App {
             .rev()
             .find(|(rect, _)| inside(rect))
             .map(|(_, hit)| *hit);
-        let rows = match mouse.kind {
-            MouseEventKind::ScrollUp => -WHEEL,
-            MouseEventKind::ScrollDown => WHEEL,
-            MouseEventKind::Down(MouseButton::Left) => return self.click(hit),
-            _ => return Update::none(),
-        };
-        if self.modal.is_none() && self.pages.is_empty() {
-            match hit {
-                Some(Hit::Main(_)) => self.pane = Pane::Main,
-                Some(Hit::Detail(_)) => self.pane = Pane::Detail,
-                _ => {}
-            }
-        }
-        self.move_by(rows)
+        update.merge(match mouse.kind {
+            MouseEventKind::ScrollUp => self.move_by(-WHEEL),
+            MouseEventKind::ScrollDown => self.move_by(WHEEL),
+            MouseEventKind::Down(MouseButton::Left) => self.click(hit, had_keyboard),
+            _ => Update::none(),
+        })
     }
 
-    fn click(&mut self, hit: Option<Hit>) -> Update<Msg> {
+    fn click(&mut self, hit: Option<Hit>, had_keyboard: PaneId) -> Update<Msg> {
+        self.pending.clear();
         let confirming = matches!(self.modal, Some(Modal::Confirm { .. }));
         match hit {
             Some(Hit::Run(action)) => {
@@ -139,7 +180,7 @@ impl App {
             }
             _ if confirming => Update::none(),
             Some(Hit::Menu(row)) => {
-                if let Some(Modal::Envs(cursor)) = &mut self.modal {
+                if let Some(Modal::Envs(cursor) | Modal::Layout(cursor)) = &mut self.modal {
                     cursor.selected = row;
                     return self.run(Action::Open);
                 }
@@ -150,31 +191,22 @@ impl App {
                 self.modal = None;
                 Update::redraw()
             }
-            Some(Hit::Main(row)) => {
-                let again = self.pane == Pane::Main && self.screen().cursor.selected == row;
-                self.filtering = false;
-                self.pane = Pane::Main;
-                if again {
-                    return self.run(Action::Open);
-                }
-                self.screen_mut().cursor.selected = row;
-                self.chose_row()
-            }
-            Some(Hit::Detail(row)) => {
-                let again = self.pane == Pane::Detail && self.detail_cursor.selected == row;
-                self.filtering = false;
-                self.pane = Pane::Detail;
-                self.detail_cursor.selected = row;
-                if again {
-                    return self.run(Action::Open);
+            Some(Hit::Row(PaneId::Log, row)) => {
+                if let Some(log) = &mut self.log {
+                    log.select(row);
                 }
                 Update::redraw()
             }
-            Some(Hit::LogLine(i)) => {
-                if let Some(log) = self.log_mut() {
-                    log.select(i);
+            Some(Hit::Row(pane, row)) => {
+                let again = had_keyboard == pane && self.cursor(pane).selected == row;
+                self.filtering = false;
+                self.pane = pane;
+                self.cursor_mut(pane).selected = row;
+                let update = self.moved_in(pane);
+                if again {
+                    return update.merge(self.run(Action::Open));
                 }
-                Update::redraw()
+                update
             }
             None => Update::none(),
         }
@@ -205,7 +237,7 @@ impl App {
             }
             Action::Filter => {
                 self.modal = None;
-                self.filtering = !matches!(self.pages.last(), Some(Page::Failure { .. }));
+                self.filtering = self.pane != PaneId::Traceback;
                 Update::redraw()
             }
             Action::Window => self.set_window(self.next_window()),
@@ -225,13 +257,30 @@ impl App {
             Action::Top => self.move_by(isize::MIN),
             Action::Bottom => self.move_by(isize::MAX),
             Action::Open => self.open(),
-            Action::SwitchPane => {
-                self.pane = match self.pane {
-                    Pane::Main if self.tab != Tab::Containers => Pane::Detail,
-                    _ => Pane::Main,
-                };
-                self.chose_row()
+            Action::PaneLayout => {
+                self.modal = Some(Modal::Layout(Cursor::default()));
+                Update::redraw()
             }
+            Action::PaneReset => self.reset_layout(),
+            Action::NextPane => self.next_pane(true),
+            Action::PreviousPane => self.next_pane(false),
+            Action::PaneMaximize => self.pane_command(PanelCommand::ToggleMaximize),
+            Action::PaneMinimize => self.pane_command(PanelCommand::ToggleMinimize),
+            Action::PaneClose => self.pane_command(PanelCommand::Close),
+            Action::PaneNextTab => self.pane_command(PanelCommand::NextTab),
+            Action::PanePreviousTab => self.pane_command(PanelCommand::PreviousTab),
+            Action::PaneLeft => self.pane_command(PanelCommand::Focus(Direction::Left)),
+            Action::PaneDown => self.pane_command(PanelCommand::Focus(Direction::Down)),
+            Action::PaneUp => self.pane_command(PanelCommand::Focus(Direction::Up)),
+            Action::PaneRight => self.pane_command(PanelCommand::Focus(Direction::Right)),
+            Action::PaneMoveLeft => self.pane_command(PanelCommand::Move(Direction::Left)),
+            Action::PaneMoveDown => self.pane_command(PanelCommand::Move(Direction::Down)),
+            Action::PaneMoveUp => self.pane_command(PanelCommand::Move(Direction::Up)),
+            Action::PaneMoveRight => self.pane_command(PanelCommand::Move(Direction::Right)),
+            Action::PaneWider => self.pane_command(PanelCommand::Grow(ACROSS, RESIZE.0)),
+            Action::PaneNarrower => self.pane_command(PanelCommand::Shrink(ACROSS, RESIZE.0)),
+            Action::PaneTaller => self.pane_command(PanelCommand::Grow(DOWN, RESIZE.1)),
+            Action::PaneShorter => self.pane_command(PanelCommand::Shrink(DOWN, RESIZE.1)),
             Action::AppLogs | Action::FailureLogs | Action::ContainerLogs => self.open_log(),
             Action::StopApp | Action::StopContainer | Action::RollBack => self.request(action),
             Action::Yes | Action::InputSubmit if self.modal.is_some() => self.confirmed(),
@@ -275,7 +324,7 @@ impl App {
     }
 
     fn run_in_log(&mut self, action: Action) -> Update<Msg> {
-        let Some(log) = self.log_mut() else {
+        let Some(log) = &mut self.log else {
             return Update::none();
         };
         match action {
@@ -309,72 +358,84 @@ impl App {
 
     /// Rows in a page of whatever has the keyboard.
     fn page(&self) -> isize {
-        let height = match (&self.modal, self.pages.last(), self.pane) {
-            (Some(Modal::Help(c) | Modal::Envs(c)), ..) => c.height,
-            (_, Some(Page::Logs(log)), _) => log.height,
-            (_, Some(Page::Failure { cursor, .. }), _) => cursor.height,
-            (.., Pane::Main) => self.screen().cursor.height,
-            (.., Pane::Detail) => self.detail_cursor.height,
+        let height = match (&self.modal, &self.log) {
+            (Some(Modal::Help(c) | Modal::Envs(c) | Modal::Layout(c)), _) => c.height,
+            (_, Some(log)) if self.pane == PaneId::Log => log.height,
+            _ => self.cursor(self.pane).height,
         };
         isize::try_from(height.saturating_sub(1).max(1)).unwrap_or(isize::MAX)
     }
 
     fn move_by(&mut self, rows: isize) -> Update<Msg> {
-        let env_count = self.env_choices().len();
+        let (envs, layout) = (self.env_choices().len(), self.layout_rows().len());
         match &mut self.modal {
-            Some(Modal::Help(cursor)) => {
-                cursor.move_by(rows, usize::MAX);
-                return Update::redraw();
-            }
-            Some(Modal::Envs(cursor)) => {
-                cursor.move_by(rows, env_count);
-                return Update::redraw();
-            }
+            Some(Modal::Help(cursor)) => cursor.move_by(rows, usize::MAX),
+            Some(Modal::Envs(cursor)) => cursor.move_by(rows, envs),
+            Some(Modal::Layout(cursor)) => cursor.move_by(rows, layout),
             Some(Modal::Confirm { .. }) => return Update::none(),
-            None => {}
+            None => return self.move_in(self.pane, rows),
         }
-        match self.pages.last_mut() {
-            Some(Page::Logs(log)) => {
+        Update::redraw()
+    }
+
+    /// Move the selection of `pane`.
+    fn move_in(&mut self, pane: PaneId, rows: isize) -> Update<Msg> {
+        if pane == PaneId::Log {
+            if let Some(log) = &mut self.log {
                 log.move_by(rows);
-                return Update::redraw();
             }
-            Some(Page::Failure { cursor, .. }) => {
-                cursor.move_by(rows, usize::MAX);
-                return Update::redraw();
-            }
-            None => {}
+            return Update::redraw();
+        }
+        let len = self.rows(pane);
+        self.cursor_mut(pane).move_by(rows, len);
+        self.moved_in(pane)
+    }
+
+    /// Someone chose another row of `pane`.
+    fn moved_in(&mut self, pane: PaneId) -> Update<Msg> {
+        if pane == self.tab.main() {
+            return self.chose_row();
+        }
+        Update::redraw()
+    }
+
+    fn back(&mut self) -> Update<Msg> {
+        if self.modal.take().is_some() || self.restore_maximized() {
+            return Update::redraw();
         }
         match self.pane {
-            Pane::Main => {
-                let len = self.row_ids().len();
-                self.screen_mut().cursor.move_by(rows, len);
-                self.chose_row()
+            PaneId::Log | PaneId::Traceback => self.close(self.pane),
+            pane if pane == self.tab.main() => {
+                self.screen_mut().filter.clear();
+                self.settle()
             }
-            Pane::Detail => {
-                let len = self.detail_len();
-                self.detail_cursor.move_by(rows, len);
+            _ => {
+                self.go_to(self.tab.main());
                 Update::redraw()
             }
         }
     }
 
-    fn back(&mut self) -> Update<Msg> {
-        if self.modal.take().is_some() {
-            return Update::redraw();
-        }
-        match self.pages.pop() {
-            Some(Page::Logs(_)) => {
-                return Update::redraw().cancel_subscription(SubscriptionKey::new(tasks::LOG));
+    /// Close the log or the traceback, going back to where it came from.
+    pub fn close(&mut self, pane: PaneId) -> Update<Msg> {
+        let mut update = Update::redraw();
+        match pane {
+            PaneId::Log => {
+                self.log = None;
+                update = update.cancel_subscription(SubscriptionKey::new(tasks::LOG));
             }
-            Some(Page::Failure { .. }) => return Update::redraw(),
-            None => {}
+            PaneId::Traceback => self.traceback = None,
+            _ => return Update::none(),
         }
-        if self.pane == Pane::Detail {
-            self.pane = Pane::Main;
-        } else {
-            self.screen_mut().filter.clear();
+        if self.pane == pane {
+            let present = self.present();
+            let from = match pane {
+                PaneId::Log => self.came_from.filter(|p| present.contains(p)),
+                _ => Some(PaneId::Calls),
+            };
+            self.go_to(from.unwrap_or_else(|| self.tab.main()));
         }
-        self.settle()
+        update
     }
 
     fn open(&mut self) -> Update<Msg> {
@@ -390,38 +451,36 @@ impl App {
                     _ => Update::redraw(),
                 };
             }
+            Some(Modal::Layout(cursor)) => {
+                self.modal = None;
+                let row = self.layout_rows().into_iter().nth(cursor.selected);
+                return row.map_or_else(Update::redraw, |row| self.run_layout_row(row));
+            }
             Some(_) => return Update::none(),
             None => {}
         }
-        if !self.pages.is_empty() {
-            return Update::none();
-        }
-        match (self.tab, self.pane) {
-            (Tab::Containers, _) => self.open_log(),
-            (_, Pane::Main) => {
-                self.pane = Pane::Detail;
-                self.chose_row()
+        match self.pane {
+            PaneId::Apps | PaneId::Failures => {
+                let update = self.chose_row();
+                self.go_to(self.tab.details()[0]);
+                update
             }
-            (Tab::Apps, Pane::Detail) => {
-                match self.detail_rows().get(self.detail_cursor.selected) {
-                    Some(DetailRow::Function(_)) => self.open_log(),
-                    _ => Update::none(),
-                }
-            }
-            (Tab::Failures, Pane::Detail) => {
-                let failure = self.failures().get(self.detail_cursor.selected).cloned();
+            PaneId::Functions | PaneId::Containers => self.open_log(),
+            PaneId::Calls => {
+                let row = self.cursor(PaneId::Calls).selected;
+                let failure = self.failures().get(row).cloned();
                 if let (Some(failure), Some(stats)) = (failure, self.selected_function().cloned()) {
-                    self.pages.push(Page::Failure {
-                        failure: Box::new(failure),
-                        stats: Box::new(stats),
-                        cursor: Cursor::default(),
-                    });
+                    self.traceback = Some(Traceback { failure, stats });
+                    *self.cursor_mut(PaneId::Traceback) = Cursor::default();
+                    self.go_to(PaneId::Traceback);
                 }
                 Update::redraw()
             }
+            PaneId::Deployments | PaneId::Traceback | PaneId::Log => Update::none(),
         }
     }
 
+    /// Open the log of what is selected, in place of the one that is open.
     fn open_log(&mut self) -> Update<Msg> {
         let Some((title, scope)) = self.selected_log() else {
             return Update::none();
@@ -430,32 +489,28 @@ impl App {
         let ui = &self.config.ui;
         let log = LogView::new(id, title, scope.clone(), ui.log_timestamps, ui.log_buffer);
         let follow = tasks::log(self.client.clone(), id, scope, ui.log_tail);
-        self.pages.push(Page::Logs(Box::new(log)));
+        self.log = Some(log);
+        if self.pane != PaneId::Log {
+            self.came_from = Some(self.pane);
+        }
+        self.go_to(PaneId::Log);
         Update::redraw().with_subscription(follow)
     }
 
     fn copy(&mut self) -> Update<Msg> {
-        let text = if let Some(log) = self.log() {
-            log.line(log.selected).map(|l| l.text.clone())
-        } else if let Some(Page::Failure { failure, .. }) = self.pages.last() {
-            Some(failure.call.id.clone())
-        } else {
-            match (self.tab, self.pane) {
-                (Tab::Apps, Pane::Detail) => {
-                    match self.detail_rows().get(self.detail_cursor.selected) {
-                        Some(DetailRow::Function(f)) => Some(f.function_id.clone()),
-                        Some(DetailRow::Deployment(d)) => d.commit.clone(),
-                        None => None,
-                    }
-                }
-                (Tab::Failures, Pane::Detail) => self
-                    .failures()
-                    .get(self.detail_cursor.selected)
-                    .map(|f| f.call.id.clone()),
-                _ => self
-                    .row_ids()
-                    .into_iter()
-                    .nth(self.screen().cursor.selected),
+        let row = self.cursor(self.pane).selected;
+        let text = match self.pane {
+            PaneId::Log => self
+                .log
+                .as_ref()
+                .and_then(|log| log.line(log.selected))
+                .map(|l| l.text.clone()),
+            PaneId::Traceback => self.traceback.as_ref().map(|t| t.failure.call.id.clone()),
+            PaneId::Functions => self.functions().get(row).map(|f| f.function_id.clone()),
+            PaneId::Deployments => self.deployments().get(row).and_then(|d| d.commit.clone()),
+            PaneId::Calls => self.failures().get(row).map(|f| f.call.id.clone()),
+            PaneId::Apps | PaneId::Failures | PaneId::Containers => {
+                self.row_ids().into_iter().nth(row)
             }
         };
         match text.map(|text| (outside::copy(&text), text)) {
@@ -469,8 +524,8 @@ impl App {
     }
 
     fn browse(&mut self) -> Update<Msg> {
-        let app_id = match (self.pages.last(), self.tab) {
-            (Some(Page::Logs(log)), _) => Some(log.scope.app_id.clone()),
+        let app_id = match (&self.log, self.tab) {
+            (Some(log), _) if self.pane == PaneId::Log => Some(log.scope.app_id.clone()),
             (_, Tab::Apps) => self.selected_app().map(|a| a.id.clone()),
             (_, Tab::Failures) => self.selected_function().map(|f| f.app_id.clone()),
             (_, Tab::Containers) => self.selected_container().map(|c| c.app_id.clone()),
@@ -501,10 +556,9 @@ impl App {
                 }),
             },
             _ => {
-                let rows = self.detail_rows();
-                let row = rows.get(self.detail_cursor.selected);
-                match (self.pane, row, self.selected_app()) {
-                    (Pane::Detail, Some(DetailRow::Deployment(d)), Some(app)) => {
+                let row = self.cursor(PaneId::Deployments).selected;
+                match (self.pane, self.deployments().get(row), self.selected_app()) {
+                    (PaneId::Deployments, Some(d), Some(app)) => {
                         if !d.can_roll_back {
                             return self.say("Modal cannot roll back to that one", Tone::Warning);
                         }
@@ -564,20 +618,12 @@ impl App {
         }
     }
 
+    /// Go to a screen's list. The log stays open beside it.
     fn show(&mut self, tab: Tab) -> Update<Msg> {
         self.modal = None;
-        self.filtering = false;
-        let mut update = Update::redraw();
-        if !self.pages.is_empty() {
-            self.pages.clear();
-            update = update.cancel_subscription(SubscriptionKey::new(tasks::LOG));
-        }
-        if tab != self.tab {
-            self.tab = tab;
-            self.pane = Pane::Main;
-            self.detail_cursor = Cursor::default();
-        }
-        update.merge(self.settle()).merge(self.load_missing())
+        self.tab = tab;
+        self.go_to(tab.main());
+        self.settle().merge(self.load_missing())
     }
 
     fn set_window(&mut self, window: String) -> Update<Msg> {
@@ -621,10 +667,11 @@ impl App {
             id: self.sweep.id,
             ..Sweep::default()
         };
-        self.pages.clear();
-        self.pane = Pane::Main;
+        self.traceback = None;
+        self.log = None;
+        self.pane = self.tab.main();
+        self.cursors = Default::default();
         for screen in &mut self.screens {
-            screen.cursor = Cursor::default();
             screen.selected = None;
         }
         // Apps are not loaded yet, so this starts no sweep to cancel.
@@ -684,11 +731,10 @@ impl App {
     /// Reload what is on screen.
     fn refresh(&mut self) -> Update<Msg> {
         // A log reloads itself; asking again starts over after an error.
-        if let Some(log) = self.log() {
+        if let Some(log) = self.log.as_ref().filter(|_| self.pane == PaneId::Log) {
             if log.live || log.loading {
                 return Update::none();
             }
-            self.pages.pop();
             return self.open_log();
         }
         let mut update = self.reload_lists();
@@ -725,20 +771,17 @@ impl App {
     /// After rows changed under it: find the selected row again.
     fn settle(&mut self) -> Update<Msg> {
         let ids = self.row_ids();
-        let screen = self.screen_mut();
-        let found = screen
-            .selected
-            .as_ref()
-            .and_then(|id| ids.iter().position(|i| i == id));
-        screen.cursor.selected =
-            found.unwrap_or_else(|| screen.cursor.selected.min(ids.len().saturating_sub(1)));
+        let chosen = self.screen().selected.as_ref();
+        let found = chosen.and_then(|id| ids.iter().position(|i| i == id));
+        let cursor = self.cursor_mut(self.tab.main());
+        cursor.selected = found.unwrap_or_else(|| cursor.selected.min(ids.len().saturating_sub(1)));
         self.selection_moved()
     }
 
     /// Remember the row someone chose. Until they choose one, the selection
     /// stays at the top while rows arrive and change places.
     fn chose_row(&mut self) -> Update<Msg> {
-        let row = self.screen().cursor.selected;
+        let row = self.cursor(self.tab.main()).selected;
         self.screen_mut().selected = self.row_ids().into_iter().nth(row);
         self.selection_moved()
     }
@@ -755,7 +798,8 @@ impl App {
                 if self.detail.as_ref().is_some_and(|d| d.app_id == app.id) {
                     return update;
                 }
-                self.detail_cursor = Cursor::default();
+                *self.cursor_mut(PaneId::Functions) = Cursor::default();
+                *self.cursor_mut(PaneId::Deployments) = Cursor::default();
                 self.detail = Some(AppDetail {
                     app_id: app.id.clone(),
                     functions: Load::started(),
@@ -778,7 +822,7 @@ impl App {
                 {
                     return update;
                 }
-                self.detail_cursor = Cursor::default();
+                *self.cursor_mut(PaneId::Calls) = Cursor::default();
                 self.load_calls(function)
             }
             Tab::Containers => update,
@@ -860,7 +904,7 @@ impl App {
                 Update::redraw()
             }
             Msg::LogLoaded(id, result) => {
-                if let Some(log) = self.log_mut().filter(|log| log.id == id) {
+                if let Some(log) = self.log.as_mut().filter(|log| log.id == id) {
                     log.loading = false;
                     match result {
                         Ok(lines) => {
@@ -873,13 +917,13 @@ impl App {
                 Update::redraw()
             }
             Msg::LogLines(id, lines) => {
-                if let Some(log) = self.log_mut().filter(|log| log.id == id) {
+                if let Some(log) = self.log.as_mut().filter(|log| log.id == id) {
                     log.push(lines);
                 }
                 Update::redraw()
             }
             Msg::LogEnded(id, problem) => {
-                if let Some(log) = self.log_mut().filter(|log| log.id == id) {
+                if let Some(log) = self.log.as_mut().filter(|log| log.id == id) {
                     log.live = false;
                     log.error = problem;
                 }
@@ -938,7 +982,7 @@ impl App {
             Update::none()
         };
         // Nobody is looking: leave Modal alone.
-        if !self.focused || !self.pages.is_empty() {
+        if !self.focused {
             return update;
         }
         let ui = &self.config.ui;
@@ -962,7 +1006,7 @@ impl App {
             || self.environments.loading
             || self.apps.loading
             || self.containers.loading
-            || self.log().is_some_and(|l| l.loading)
+            || self.log.as_ref().is_some_and(|l| l.loading)
             || self.calls.as_ref().is_some_and(|(_, c)| c.loading)
             || self
                 .detail
@@ -1012,7 +1056,7 @@ impl App {
     }
 
     /// Show a passing message.
-    fn say(&mut self, text: impl Into<String>, tone: Tone) -> Update<Msg> {
+    pub fn say(&mut self, text: impl Into<String>, tone: Tone) -> Update<Msg> {
         let seconds = if tone == Tone::Error { 10 } else { 4 };
         self.toast = Some((text.into(), tone, self.tick + seconds * TICKS));
         Update::redraw()

@@ -113,12 +113,15 @@ dependencies = [
  "bmux_clipboard",
  "bmux_keyboard",
  "bmux_tui",
+ "bmux_tui_components",
  "bmux_tui_runtime",
  "futures-util",
+ "serde",
  "switchy_async",
  "tempfile",
  "thiserror",
  "tokio",
+ "toml",
 ]
 
 [[package]]
@@ -371,6 +374,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "bmux_tui_components"
+version = "0.0.1-alpha.5"
+source = "git+https://github.com/BSteffaniak/bmux?branch=master#8d3c905d3580dcfabb77ab0bdf312cae259bf834"
+dependencies = [
+ "bmux_color",
+ "bmux_keyboard",
+ "bmux_tui",
+ "bmux_unicode_segmentation",
+ "serde",
+ "serde_json",
+ "web-time",
+]
+
+[[package]]
 name = "bmux_tui_runtime"
 version = "0.0.1-alpha.5"
 source = "git+https://github.com/BSteffaniak/bmux?branch=master#8d3c905d3580dcfabb77ab0bdf312cae259bf834"
@@ -535,7 +552,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1300,7 +1317,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1624,7 +1641,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

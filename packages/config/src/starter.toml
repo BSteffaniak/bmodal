@@ -18,6 +18,8 @@
 #color = "auto"
 # auto, unicode or ascii
 #glyphs = "auto"
+# Remember where panes are between runs.
+#remember_layout = true
 # How far back to count calls and failures at first (at most 7d).
 #window = "24h"
 # Seconds between reloads of apps and containers, and of failure counts.
@@ -45,3 +47,4 @@
 #[keys.global]
 #"ctrl+r" = "refresh"
 #x = ""                    # unbind a key
+#"ctrl+w m" = "pane-maximize"   # keys pressed one after the other

@@ -36,6 +36,18 @@ cargo install --path packages/bmodal               # from a checkout (inside `ni
 | 2 Failures | every function that failed in the window, worst first, and its failed calls with the exception; `enter` opens the traceback, `l` that call's log |
 | 3 Containers | running containers |
 
+**Panes.** Everything is a pane, the log and the traceback included, and a log
+stays open beside whatever you look at next. Drag a title to put a pane
+anywhere: beside another, along an edge, or onto another's title to share its
+place behind tabs. Drag the border between two to resize; the title row has
+minimize, maximize (or double-click it) and close (`┤ ▾ ⤢ × ├`). From the
+keyboard, `tab` goes to the next pane, and `ctrl+w` starts the rest and lists
+them: `o` maximize, `z` minimize, `c` close, `H` `J` `K` `L` move, `h` `j` `k`
+`l` go, `<` `>` `+` `-` resize, `t` next tab, `r` bring closed panes back, `=`
+put everything back. The layout is kept in
+`~/.local/state/bmodal/state.toml` (`[ui] remember_layout = false` turns that
+off). A narrow terminal shows one pane at a time.
+
 Logs open with `l` from anywhere and follow new lines until you scroll up:
 `/` filters, `s` picks stdout, stderr or system, `n`/`N` jump between
 tracebacks. `w` changes how far back calls are counted, `e` switches
@@ -89,6 +101,7 @@ refresh_secs = 15
 [keys.global]
 "ctrl+r" = "refresh"        # replaces the default key
 w = ""                      # unbinds one
+"ctrl+w m" = "pane-maximize"   # keys pressed one after the other
 ```
 
 Every Modal environment is available under its own name without a table. The

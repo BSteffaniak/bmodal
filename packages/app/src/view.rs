@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 
 use bmodal_client::format::{ago, datetime, log_time, now, span};
 use bmodal_client::logs::LogSource;
-use bmodal_client::models::{AppState, CallOutcome, Deployment, FunctionStats};
+use bmodal_client::models::{AppState, CallOutcome, Deployment, Failure, FunctionStats};
 use bmodal_theme::{Theme, Tone, color};
 use bmux_tui::geometry::Rect;
 use bmux_tui::paint::PaintCx;
@@ -13,8 +13,12 @@ use bmux_tui::style::{Color, Modifier, Style};
 use bmux_tui::text::{Line, Span};
 
 use crate::keymap::{Action, Scope};
-use crate::state::{App, DetailRow, Hit, Load, Modal, Page, Pane, Tab};
+use crate::logs_view::LogView;
+use crate::panes::{LayoutRow, PaneId};
+use crate::state::{App, Hit, Load, Modal, Tab};
 use crate::ui;
+
+pub mod panes;
 
 /// The smallest terminal worth drawing in.
 const MIN: (u16, u16) = (60, 12);
@@ -32,11 +36,7 @@ pub fn render(app: &mut App, cx: &mut PaintCx<'_, '_>) {
     }
     header(app, cx, ui::row(full, 0));
     let body = Rect::new(full.x, full.y + 1, full.width, full.height - 3);
-    match app.pages.last() {
-        Some(Page::Logs(_)) => log(app, cx, body),
-        Some(Page::Failure { .. }) => failure(app, cx, body),
-        None => screen(app, cx, body),
-    }
+    panes::render(app, cx, body);
     status(app, cx, ui::row(full, full.height - 2));
     hints(app, cx, ui::row(full, full.height - 1));
     modal(app, cx, body);
@@ -106,10 +106,10 @@ fn status(app: &App, cx: &mut PaintCx<'_, '_>, area: Rect) {
         ]);
         return ui::put(cx, x, area.y, width, &line);
     }
-    let field = match app.pages.last() {
-        Some(Page::Logs(log)) => Some(&log.filter),
-        Some(Page::Failure { .. }) => None,
-        None => Some(&app.screen().filter),
+    let field = match (app.pane, &app.log) {
+        (PaneId::Log, Some(log)) => Some(&log.filter),
+        (PaneId::Traceback, _) => None,
+        _ => Some(&app.screen().filter),
     };
     if let Some(field) = field.filter(|f| app.filtering || !f.is_empty()) {
         let mut spans = vec![Span::styled("filter ", theme.accent().bg(bg))];
@@ -142,8 +142,8 @@ fn field_spans(
 }
 
 fn summary(app: &App) -> String {
-    match app.pages.last() {
-        Some(Page::Logs(log)) => {
+    match (app.pane, &app.log) {
+        (PaneId::Log, Some(log)) => {
             let (shown, all) = log.counts();
             let lines = if shown == all {
                 format!("{all} lines")
@@ -153,8 +153,8 @@ fn summary(app: &App) -> String {
             let source = log.source.map_or("all sources", LogSource::label);
             return format!("{lines} · {source}");
         }
-        Some(Page::Failure { .. }) => return String::new(),
-        None => {}
+        (PaneId::Traceback, _) => return String::new(),
+        _ => {}
     }
     match app.tab {
         Tab::Apps => {
@@ -188,107 +188,120 @@ fn summary(app: &App) -> String {
 }
 
 /// The actions worth a hint now, most useful first.
-fn hinted(app: &App) -> &'static [Action] {
+const fn hinted(app: &App) -> &'static [Action] {
     use Action as A;
     match &app.modal {
         Some(Modal::Confirm {
             expected: Some(_), ..
         }) => return &[A::InputSubmit, A::InputCancel],
         Some(Modal::Confirm { .. }) => return &[A::Yes, A::No],
-        Some(Modal::Envs(_)) => return &[A::Open, A::Back],
+        Some(Modal::Envs(_) | Modal::Layout(_)) => return &[A::Open, A::Back],
         Some(Modal::Help(_)) => return &[A::Back, A::Down, A::PageDown],
         None => {}
     }
     if app.filtering {
         return &[A::InputSubmit, A::InputCancel];
     }
-    match (app.pages.last(), app.tab, app.pane) {
-        (Some(Page::Logs(_)), ..) => &[
-            A::Back,
-            A::Filter,
-            A::PreviousError,
-            A::NextError,
-            A::Source,
-            A::Follow,
-            A::Timestamps,
-            A::Copy,
-            A::Help,
-        ],
-        (Some(Page::Failure { .. }), ..) => &[A::Back, A::FailureLogs, A::Copy, A::Browse, A::Help],
-        (None, Tab::Apps, Pane::Main) => &[
+    match app.pane {
+        PaneId::Apps => &[
             A::Open,
             A::AppLogs,
             A::Filter,
             A::Window,
             A::Env,
             A::StopApp,
-            A::Browse,
+            A::NextPane,
+            A::PaneLayout,
             A::Help,
             A::Quit,
         ],
-        (None, Tab::Apps, Pane::Detail) => &[
+        PaneId::Functions => &[
             A::Back,
             A::AppLogs,
-            A::RollBack,
             A::Copy,
             A::Window,
+            A::NextPane,
+            A::PaneMaximize,
             A::Help,
         ],
-        (None, Tab::Failures, Pane::Main) => &[
+        PaneId::Deployments => &[
+            A::Back,
+            A::RollBack,
+            A::Copy,
+            A::NextPane,
+            A::PaneMaximize,
+            A::Help,
+        ],
+        PaneId::Failures => &[
             A::Open,
             A::FailureLogs,
             A::Filter,
             A::Window,
             A::Refresh,
             A::Env,
+            A::NextPane,
+            A::PaneLayout,
             A::Help,
             A::Quit,
         ],
-        (None, Tab::Failures, Pane::Detail) => {
-            &[A::Back, A::Open, A::FailureLogs, A::Copy, A::Help]
-        }
-        (None, Tab::Containers, _) => &[
+        PaneId::Calls => &[
+            A::Back,
+            A::Open,
+            A::FailureLogs,
+            A::Copy,
+            A::NextPane,
+            A::PaneMaximize,
+            A::Help,
+        ],
+        PaneId::Containers => &[
             A::ContainerLogs,
             A::Filter,
             A::StopContainer,
             A::Copy,
             A::Env,
+            A::NextPane,
             A::Help,
             A::Quit,
+        ],
+        PaneId::Traceback => &[
+            A::Back,
+            A::FailureLogs,
+            A::Copy,
+            A::Browse,
+            A::PaneMaximize,
+            A::Help,
+        ],
+        PaneId::Log => &[
+            A::Back,
+            A::PaneMaximize,
+            A::Filter,
+            A::PreviousError,
+            A::NextError,
+            A::Source,
+            A::Follow,
+            A::Timestamps,
+            A::Help,
         ],
     }
 }
 
 fn hints(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
-    let bound: Vec<(Action, String)> = hinted(app)
-        .iter()
-        .filter_map(|a| app.keymap.key(*a).map(|key| (*a, key.to_owned())))
-        .collect();
+    let bound: Vec<(Action, String)> = if app.pending.is_empty() {
+        hinted(app)
+            .iter()
+            .filter_map(|a| app.keymap.key(*a).map(|key| (*a, key.to_owned())))
+            .collect()
+    } else {
+        // Halfway through a longer binding: what can come next.
+        let following = app.keymap.following(&app.pending, app.scopes());
+        following.into_iter().map(|(k, a)| (a, k)).collect()
+    };
     let labels: Vec<(&str, &str)> = bound.iter().map(|(a, k)| (k.as_str(), a.hint())).collect();
     let theme = app.theme;
     let rects = ui::key_hints(cx, area, &labels, &theme, color(theme.bg));
     for ((action, _), rect) in bound.iter().zip(rects) {
         app.hits.push((rect, Hit::Run(*action)));
     }
-}
-
-/// A list on the left, details of its selection on the right.
-fn screen(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
-    if app.tab == Tab::Containers {
-        return main_list(app, cx, area);
-    }
-    let left = (area.width * 9 / 20).clamp(28, 90);
-    main_list(app, cx, Rect::new(area.x, area.y, left, area.height));
-    let right = Rect::new(area.x + left, area.y, area.width - left, area.height);
-    match app.tab {
-        Tab::Apps => app_detail(app, cx, right),
-        _ => calls(app, cx, right),
-    }
-}
-
-fn title(app: &App, text: &str) -> Line {
-    let style = app.theme.title().bg(color(app.theme.surface));
-    Line::from_spans(vec![Span::styled(text.to_owned(), style)])
 }
 
 /// A cell: its text, width (`0`: whatever is left) and style.
@@ -433,28 +446,33 @@ fn no_rows(app: &App, cx: &mut PaintCx<'_, '_>, area: Rect) {
     placeholder(app, cx, area, loading, error, empty);
 }
 
-fn main_list(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
+/// The screen's own list.
+fn main_list(app: &mut App, cx: &mut PaintCx<'_, '_>, pane: PaneId, area: Rect) {
     let theme = app.theme;
-    let focused = app.pane == Pane::Main;
-    let name = Tab::ALL[app.tab.index()].1;
-    let surface = color(theme.surface);
-    let inner = ui::panel(cx, area, &theme, Some(&title(app, name)), focused, surface);
     let (head, rows) = main_rows(app);
     if rows.is_empty() {
-        return no_rows(app, cx, inner);
+        return no_rows(app, cx, area);
     }
-    cells(cx, ui::row(inner, 0), surface, &head);
-    let cursor = &mut app.screens[app.tab.index()].cursor;
-    cursor.height = usize::from(inner.height.saturating_sub(1));
+    cells(cx, ui::row(area, 0), color(theme.surface), &head);
+    let below = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    list(app, cx, pane, below, &rows);
+}
+
+/// Rows that can be selected, scrolled to show the one that is.
+fn list(app: &mut App, cx: &mut PaintCx<'_, '_>, pane: PaneId, area: Rect, rows: &[Vec<Cell>]) {
+    let theme = app.theme;
+    let focused = app.pane == pane;
+    let cursor = app.cursor_mut(pane);
+    cursor.height = usize::from(area.height);
     cursor.reveal(cursor.selected, rows.len());
     let cursor = *cursor;
-    let visible = rows.iter().enumerate().skip(cursor.top).take(cursor.height);
-    for (y, (i, row)) in (1u16..).zip(visible) {
-        let line = ui::row(inner, y);
+    let visible = rows.iter().enumerate().skip(cursor.top);
+    for (y, (i, row)) in (0..area.height).zip(visible) {
+        let line = ui::row(area, y);
         let bg = row_bg(&theme, i == cursor.selected, focused);
         ui::fill(cx, line, Style::new().bg(bg));
         cells(cx, line, bg, row);
-        app.hits.push((line, Hit::Main(i)));
+        app.hits.push((line, Hit::Row(pane, i)));
     }
 }
 
@@ -511,26 +529,36 @@ fn placeholder(
     }
 }
 
-/// A line of the details: cells, and which row it is if it can be selected.
-type DetailLine = (Vec<Cell>, Option<usize>);
-
-/// What to say below a list that is loading, failed, or empty.
-fn list_state<T>(app: &App, load: &Load<Vec<T>>) -> Option<DetailLine> {
-    let theme = app.theme;
-    let (text, style) = if let Some(error) = &load.error {
-        (error.clone(), theme.tone_text(Tone::Error))
-    } else if load.loading {
-        let text = format!("{} Loading…", ui::spinner(app.tick));
-        (text, theme.accent())
-    } else if load.data.as_ref().is_some_and(Vec::is_empty) {
-        ("none".to_owned(), theme.muted())
-    } else {
-        return None;
-    };
-    Some((vec![(text, 0, style)], None))
+/// Whether a list is loading, and why it could not be.
+fn list_state<T>(load: &Load<T>) -> (bool, Option<String>) {
+    (load.loading, load.error.clone())
 }
 
-fn function_lines(app: &App, load: &Load<Vec<FunctionStats>>) -> Vec<DetailLine> {
+/// A detail list: column names, then its rows, or why there are none.
+fn detail_list(
+    app: &mut App,
+    cx: &mut PaintCx<'_, '_>,
+    pane: PaneId,
+    area: Rect,
+    columns: &[(&str, u16)],
+    rows: &[Vec<Cell>],
+    state: Option<(bool, Option<String>)>,
+) {
+    if rows.is_empty() {
+        // Nothing selected, so nothing to say.
+        if let Some((loading, error)) = state {
+            placeholder(app, cx, area, loading, error.as_ref(), "None");
+        }
+        return;
+    }
+    let theme = app.theme;
+    let head = header_cells(&theme, columns);
+    cells(cx, ui::row(area, 0), color(theme.surface), &head);
+    let below = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    list(app, cx, pane, below, rows);
+}
+
+fn functions(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
     let theme = app.theme;
     let columns = [
         ("FUNCTION", 0),
@@ -539,35 +567,26 @@ fn function_lines(app: &App, load: &Load<Vec<FunctionStats>>) -> Vec<DetailLine>
         (" CONTS", 6),
         (" CRASH", 6),
     ];
-    let mut lines = vec![(header_cells(&theme, &columns), None)];
-    for (i, row) in app.detail_rows().into_iter().enumerate() {
-        let DetailRow::Function(f) = row else {
-            continue;
-        };
+    let row = |f: &FunctionStats| {
         let errors = f.container_errors;
-        lines.push((
-            vec![
-                (f.function.clone(), 0, theme.text()),
-                (format!("{:>7}", f.calls), 7, theme.muted()),
-                (format!("{:>7}", f.failed), 7, bad(&theme, f.failed)),
-                (format!("{:>6}", f.containers), 6, theme.muted()),
-                (format!("{errors:>6}"), 6, bad(&theme, errors)),
-            ],
-            Some(i),
-        ));
-    }
-    lines.extend(list_state(app, load));
-    lines
+        vec![
+            (f.function.clone(), 0, theme.text()),
+            (format!("{:>7}", f.calls), 7, theme.muted()),
+            (format!("{:>7}", f.failed), 7, bad(&theme, f.failed)),
+            (format!("{:>6}", f.containers), 6, theme.muted()),
+            (format!("{errors:>6}"), 6, bad(&theme, errors)),
+        ]
+    };
+    let rows: Vec<_> = app.functions().iter().map(row).collect();
+    let state = app.detail.as_ref().map(|d| list_state(&d.functions));
+    detail_list(app, cx, PaneId::Functions, area, &columns, &rows, state);
 }
 
-fn deployment_lines(app: &App, load: &Load<Vec<Deployment>>) -> Vec<DetailLine> {
+fn deployments(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
     let theme = app.theme;
     let columns = [("DEPLOYED", 8), ("WHEN", 19), ("COMMIT", 11), ("BY", 0)];
-    let mut lines = vec![(header_cells(&theme, &columns), None)];
-    for (i, row) in app.detail_rows().into_iter().enumerate() {
-        let DetailRow::Deployment(d) = row else {
-            continue;
-        };
+    let offset = app.offset;
+    let row = |d: &Deployment| {
         let commit = d.commit.as_deref().unwrap_or_default();
         let mut commit: String = commit.chars().take(10).collect();
         if d.dirty {
@@ -577,72 +596,16 @@ fn deployment_lines(app: &App, load: &Load<Vec<Deployment>>) -> Vec<DetailLine> 
             || d.deployed_by.clone(),
             |v| format!("{} (rollback to v{v})", d.deployed_by),
         );
-        lines.push((
-            vec![
-                (format!("v{}", d.version), 8, theme.text()),
-                (datetime(d.deployed_at, app.offset), 19, theme.muted()),
-                (commit, 11, theme.muted()),
-                (by, 0, theme.muted()),
-            ],
-            Some(i),
-        ));
-    }
-    lines.extend(list_state(app, load));
-    lines
-}
-
-fn app_detail(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
-    let theme = app.theme;
-    let surface = color(theme.surface);
-    let focused = app.pane == Pane::Detail;
-    let (Some(selected), Some(detail)) = (app.selected_app(), &app.detail) else {
-        ui::panel(cx, area, &theme, None, focused, surface);
-        return;
+        vec![
+            (format!("v{}", d.version), 8, theme.text()),
+            (datetime(d.deployed_at, offset), 19, theme.muted()),
+            (commit, 11, theme.muted()),
+            (by, 0, theme.muted()),
+        ]
     };
-    let heading = title(app, &selected.name);
-    let mut lines: Vec<DetailLine> = vec![
-        (
-            vec![
-                (selected.id.clone(), 26, theme.muted()),
-                (
-                    selected.state.label().to_owned(),
-                    0,
-                    theme.tone_text(app_mark(selected.state).1),
-                ),
-            ],
-            None,
-        ),
-        (Vec::new(), None),
-    ];
-    lines.extend(function_lines(app, &detail.functions));
-    lines.push((Vec::new(), None));
-    lines.extend(deployment_lines(app, &detail.deployments));
-    let inner = ui::panel(cx, area, &theme, Some(&heading), focused, surface);
-    detail_lines(app, cx, inner, &lines);
-}
-
-/// Draw detail lines, scrolled to show the selected one.
-fn detail_lines(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect, lines: &[DetailLine]) {
-    let theme = app.theme;
-    let focused = app.pane == Pane::Detail;
-    let cursor = &mut app.detail_cursor;
-    cursor.height = usize::from(area.height);
-    let at = lines.iter().position(|l| l.1 == Some(cursor.selected));
-    // The first row brings what is above it into view.
-    let line = if cursor.selected == 0 { None } else { at };
-    cursor.reveal(line.unwrap_or(0), lines.len());
-    let cursor = *cursor;
-    let visible = lines.iter().skip(cursor.top).take(cursor.height);
-    for (y, (row, index)) in (0u16..).zip(visible) {
-        let line = ui::row(area, y);
-        let selected = focused && *index == Some(cursor.selected);
-        let bg = row_bg(&theme, selected, true);
-        ui::fill(cx, line, Style::new().bg(bg));
-        cells(cx, line, bg, row);
-        if let Some(i) = index {
-            app.hits.push((line, Hit::Detail(*i)));
-        }
-    }
+    let rows: Vec<_> = app.deployments().iter().map(row).collect();
+    let state = app.detail.as_ref().map(|d| list_state(&d.deployments));
+    detail_list(app, cx, PaneId::Deployments, area, &columns, &rows, state);
 }
 
 const fn outcome_tone(outcome: CallOutcome) -> Tone {
@@ -657,43 +620,25 @@ const fn outcome_tone(outcome: CallOutcome) -> Tone {
 /// The selected function's failed calls.
 fn calls(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
     let theme = app.theme;
-    let surface = color(theme.surface);
-    let focused = app.pane == Pane::Detail;
-    let heading = app
-        .selected_function()
-        .map(|f| title(app, &format!("{} › {}", f.app, f.function)));
-    let inner = ui::panel(cx, area, &theme, heading.as_ref(), focused, surface);
     let (Some(function), Some((_, load))) = (app.selected_function(), &app.calls) else {
         return;
     };
-    let Load {
-        data: Some(report), ..
-    } = load
-    else {
-        return placeholder(app, cx, inner, load.loading, load.error.as_ref(), "");
+    let Some(report) = &load.data else {
+        return placeholder(app, cx, area, load.loading, load.error.as_ref(), "");
     };
-    let mut lines: Vec<DetailLine> = Vec::new();
     let now = now();
-    for (i, failure) in report.failures.iter().enumerate() {
+    let row = |failure: &Failure| {
         let call = &failure.call;
-        lines.push((
-            vec![
-                (
-                    format!("{:>8}", ago(call.finished_at, now)),
-                    8,
-                    theme.muted(),
-                ),
-                (
-                    call.outcome.label().to_owned(),
-                    9,
-                    theme.tone_text(outcome_tone(call.outcome)),
-                ),
-                (failure.error.clone(), 0, theme.text()),
-            ],
-            Some(i),
-        ));
-    }
-    let found = u64::try_from(report.failures.len()).unwrap_or(u64::MAX);
+        let when = format!("{:>8}", ago(call.finished_at, now));
+        let tone = theme.tone_text(outcome_tone(call.outcome));
+        vec![
+            (when, 8, theme.muted()),
+            (call.outcome.label().to_owned(), 9, tone),
+            (failure.error.clone(), 0, theme.text()),
+        ]
+    };
+    let rows: Vec<Vec<Cell>> = report.failures.iter().map(row).collect();
+    let found = u64::try_from(rows.len()).unwrap_or(u64::MAX);
     let note = if function.failed == 0 {
         format!(
             "No failed calls, but {} containers ended with an error. Its log may say why.",
@@ -709,33 +654,32 @@ fn calls(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
             function.failed - found
         )
     };
-    if !lines.is_empty() {
-        lines.push((Vec::new(), None));
+    let mut note = ui::wrap(&note, usize::from(area.width));
+    note.retain(|line| !line.is_empty());
+    // The note keeps its place at the bottom while the calls scroll.
+    let below = u16::try_from(note.len()).unwrap_or(0).min(area.height);
+    let above = area.height - below;
+    list(
+        app,
+        cx,
+        PaneId::Calls,
+        Rect::new(area.x, area.y, area.width, above),
+        &rows,
+    );
+    let style = theme.muted().bg(color(theme.surface));
+    for (y, line) in (area.y + above..area.bottom()).zip(note) {
+        ui::put_str(cx, area.x, y, area.width, &line, style);
     }
-    for line in ui::wrap(&note, usize::from(inner.width)) {
-        lines.push((vec![(line, 0, theme.muted())], None));
-    }
-    detail_lines(app, cx, inner, &lines);
 }
 
 /// A failed call's traceback.
-fn failure(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
+fn traceback(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
     let theme = app.theme;
     let surface = color(theme.surface);
     let offset = app.offset;
-    let Some(Page::Failure {
-        failure,
-        stats,
-        cursor,
-    }) = app.pages.last_mut()
-    else {
+    let Some(failure) = app.traceback.as_ref().map(|t| &t.failure) else {
         return;
     };
-    let heading = Line::from_spans(vec![Span::styled(
-        format!("{} › {}", stats.app, stats.function),
-        theme.title().bg(surface),
-    )]);
-    let inner = ui::panel(cx, area, &theme, Some(&heading), true, surface);
     let call = &failure.call;
     let took = if call.started_at > 0.0 && call.finished_at > 0.0 {
         format!(" after {}", span(call.finished_at - call.started_at))
@@ -756,7 +700,7 @@ fn failure(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
         (format!("{}  {}", call.id, call.container_id), theme.muted()),
         (String::new(), theme.text()),
     ];
-    let width = usize::from(inner.width);
+    let width = usize::from(area.width);
     for text in &failure.traceback {
         let style = if *text == failure.error {
             theme.tone_text(Tone::Error).add_modifier(Modifier::BOLD)
@@ -768,23 +712,20 @@ fn failure(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
         lines.extend(ui::wrap_code(text, width).into_iter().map(|l| (l, style)));
     }
     // `selected` is the first line shown; stop at a full last page.
-    cursor.height = usize::from(inner.height);
+    let cursor = app.cursor_mut(PaneId::Traceback);
+    cursor.height = usize::from(area.height);
     cursor.selected = cursor
         .selected
         .min(lines.len().saturating_sub(cursor.height));
     let visible = lines.iter().skip(cursor.selected);
-    for (y, (text, style)) in (inner.y..inner.bottom()).zip(visible) {
-        ui::put_str(cx, inner.x, y, inner.width, text, style.bg(surface));
+    for (y, (text, style)) in (area.y..area.bottom()).zip(visible) {
+        ui::put_str(cx, area.x, y, area.width, text, style.bg(surface));
     }
 }
 
-fn log(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
-    let theme = app.theme;
-    let surface = color(theme.surface);
-    let Some(log) = app.log() else {
-        return;
-    };
-    let (state, tone) = if log.loading {
+/// What the open log is doing.
+const fn log_state(log: &LogView) -> (&'static str, Tone) {
+    if log.loading {
         ("loading", Tone::Muted)
     } else if log.error.is_some() {
         ("stopped", Tone::Error)
@@ -794,26 +735,26 @@ fn log(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
         ("following", Tone::Success)
     } else {
         ("live, paused", Tone::Warning)
-    };
-    let heading = Line::from_spans(vec![
-        Span::styled(format!("{} ", log.title), theme.title().bg(surface)),
-        Span::styled(format!("● {state}"), theme.tone_text(tone).bg(surface)),
-    ]);
-    let mut inner = ui::panel(cx, area, &theme, Some(&heading), true, surface);
-    let empty = log.counts().0 == 0;
-    if let Some(error) = log.error.clone().filter(|_| !empty) {
-        // Keep the lines that did arrive.
-        inner.height -= 1;
-        let y = inner.bottom();
-        let style = theme.tone_text(Tone::Error).bg(surface);
-        ui::put_str(cx, inner.x, y, inner.width, &error, style);
     }
-    let Some(log) = app.log_mut() else {
+}
+
+fn log(app: &mut App, cx: &mut PaintCx<'_, '_>, mut area: Rect) {
+    let theme = app.theme;
+    let surface = color(theme.surface);
+    let focused = app.pane == PaneId::Log;
+    let Some(log) = &mut app.log else {
         return;
     };
-    log.height = usize::from(inner.height);
+    let empty = log.counts().0 == 0;
+    if let Some(error) = log.error.as_ref().filter(|_| !empty && area.height > 1) {
+        // Keep the lines that did arrive.
+        area.height -= 1;
+        let style = theme.tone_text(Tone::Error).bg(surface);
+        ui::put_str(cx, area.x, area.bottom(), area.width, error, style);
+    }
+    log.height = usize::from(area.height);
     log.settle();
-    let Some(log) = app.log() else {
+    let Some(log) = &app.log else {
         return;
     };
     if empty {
@@ -824,15 +765,14 @@ fn log(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
         } else {
             "Nothing logged in the last 30 days"
         };
-        return placeholder(app, cx, inner, log.loading, log.error.as_ref(), text);
+        return placeholder(app, cx, area, log.loading, log.error.as_ref(), text);
     }
-    let mut hits = Vec::new();
-    for (y, i) in (inner.y..inner.bottom()).zip(log.top..) {
+    for (y, i) in (area.y..area.bottom()).zip(log.top..) {
         let Some(line) = log.line(i) else {
             break;
         };
-        let bg = row_bg(&theme, i == log.selected, true);
-        let row = Rect::new(inner.x, y, inner.width, 1);
+        let bg = row_bg(&theme, i == log.selected, focused);
+        let row = Rect::new(area.x, y, area.width, 1);
         ui::fill(cx, row, Style::new().bg(bg));
         let mut spans = Vec::new();
         if log.timestamps {
@@ -846,16 +786,16 @@ fn log(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
         };
         let text: String = line.text.chars().skip(log.left).collect();
         spans.push(Span::styled(text, style.bg(bg)));
-        ui::put(cx, inner.x, y, inner.width, &Line::from_spans(spans));
-        hits.push((row, Hit::LogLine(i)));
+        ui::put(cx, area.x, y, area.width, &Line::from_spans(spans));
+        app.hits.push((row, Hit::Row(PaneId::Log, i)));
     }
-    app.hits.extend(hits);
 }
 
 fn modal(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
     match app.modal {
         Some(Modal::Help(_)) => help(app, cx, area),
         Some(Modal::Envs(_)) => envs(app, cx, area),
+        Some(Modal::Layout(_)) => layout_menu(app, cx, area),
         Some(Modal::Confirm { .. }) => confirm(app, cx, area),
         None => {}
     }
@@ -898,29 +838,50 @@ fn help(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
 }
 
 fn envs(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
+    let current = app.env_name();
+    let names = app.env_choices().into_iter();
+    let rows: Vec<(bool, String)> = names.map(|n| (n == current, n)).collect();
+    if rows.is_empty() {
+        let error = app.environments.error.clone();
+        let text = error.unwrap_or_else(|| "Loading…".to_owned());
+        return menu(app, cx, area, "Environment", &[(false, text)]);
+    }
+    menu(app, cx, area, "Environment", &rows);
+}
+
+fn layout_menu(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
+    let rows = app.layout_rows().into_iter();
+    let rows: Vec<(bool, String)> = rows
+        .map(|row| match row {
+            LayoutRow::Pane(pane) => (app.pane_open(pane), pane.name().to_owned()),
+            LayoutRow::Reset => (false, "Put every pane back".to_owned()),
+        })
+        .collect();
+    menu(app, cx, area, "Layout", &rows);
+}
+
+/// A list to choose from; marked rows have a dot.
+fn menu(
+    app: &mut App,
+    cx: &mut PaintCx<'_, '_>,
+    area: Rect,
+    title: &'static str,
+    rows: &[(bool, String)],
+) {
     let theme = app.theme;
     let bg = color(theme.overlay);
-    let names = app.env_choices();
-    let height = u16::try_from(names.len().max(1)).unwrap_or(u16::MAX);
+    let height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
     let rect = ui::center(area, 44, height.saturating_add(2));
-    let heading = Line::from_spans(vec![Span::styled("Environment", theme.title().bg(bg))]);
+    let heading = Line::from_spans(vec![Span::styled(title, theme.title().bg(bg))]);
     let inner = ui::panel(cx, rect, &theme, Some(&heading), true, bg);
-    if names.is_empty() {
-        let error = app.environments.error.as_deref();
-        let text = error.unwrap_or("Loading…");
-        let style = theme.muted().bg(bg);
-        ui::put_str(cx, inner.x, inner.y, inner.width, text, style);
-        return;
-    }
-    let current = app.env_name().to_owned();
-    let Some(Modal::Envs(cursor)) = &mut app.modal else {
+    let Some(Modal::Envs(cursor) | Modal::Layout(cursor)) = &mut app.modal else {
         return;
     };
     cursor.height = usize::from(inner.height);
-    cursor.reveal(cursor.selected, names.len());
+    cursor.reveal(cursor.selected, rows.len());
     let cursor = *cursor;
-    let visible = names.iter().enumerate().skip(cursor.top);
-    for (y, (i, name)) in (inner.y..inner.bottom()).zip(visible) {
+    let visible = rows.iter().enumerate().skip(cursor.top);
+    for (y, (i, (marked, text))) in (inner.y..inner.bottom()).zip(visible) {
         let row = Rect::new(inner.x, y, inner.width, 1);
         let bg = if i == cursor.selected {
             color(theme.selection)
@@ -928,10 +889,10 @@ fn envs(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
             bg
         };
         ui::fill(cx, row, Style::new().bg(bg));
-        let mark = if *name == current { "● " } else { "  " };
+        let mark = if *marked { "● " } else { "  " };
         let line = Line::from_spans(vec![
             Span::styled(mark, theme.accent().bg(bg)),
-            Span::styled(name.clone(), theme.text().bg(bg)),
+            Span::styled(text.clone(), theme.text().bg(bg)),
         ]);
         ui::put(cx, row.x, y, row.width, &line);
         app.hits.push((row, Hit::Menu(i)));

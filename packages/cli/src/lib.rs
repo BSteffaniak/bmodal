@@ -72,7 +72,10 @@ async fn dispatch(cli: Cli, offset: output::Offset) -> anyhow::Result<()> {
     }
     let client = Client::new(&profile)?;
     let Some(command) = cli.command else {
-        let app = App::new(client, config, target, offset)?.reloading(options, overrides);
+        let state = bmodal_config::state_path().filter(|_| config.ui.remember_layout);
+        let app = App::new(client, config, target, offset)?
+            .reloading(options, overrides)
+            .remembering(state);
         return Ok(bmodal_app::run(app).await?);
     };
     let context = commands::Context {

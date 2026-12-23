@@ -8,6 +8,7 @@
 //! * `update`: input and messages → state changes and background work.
 //! * `tasks`: that work; the UI never awaits the network.
 //! * `view`: drawing; pure but for layout facts it notes in the state.
+//! * `panes`: where everything is, and moving it around.
 //! * `keymap`: every key, configurable.
 //! * `program`: the runtime loop and terminal.
 
@@ -21,6 +22,7 @@ mod logs_view;
 mod msg;
 mod output;
 mod outside;
+mod panes;
 mod program;
 mod state;
 mod tasks;
@@ -28,7 +30,7 @@ mod ui;
 mod update;
 mod view;
 
-pub use keymap::{Action, Keymap, KeymapError, Scope};
+pub use keymap::{Action, Keymap, KeymapError, Match, Scope};
 pub use program::{TuiError, run};
 pub use state::{App, Overrides};
 

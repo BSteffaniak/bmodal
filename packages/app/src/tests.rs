@@ -10,7 +10,7 @@ use bmodal_client::models::{
 };
 use bmodal_client::{AppStats, Client};
 use bmodal_config::{Config, Credentials, Loaded, Profile};
-use bmux_keyboard::{KeyCode, KeyStroke};
+use bmux_keyboard::{KeyCode, KeyStroke, Modifiers};
 use bmux_tui::buffer::Buffer;
 use bmux_tui::event::{Event, MouseButton, MouseEvent, MouseEventKind};
 use bmux_tui::frame::Frame;
@@ -19,7 +19,8 @@ use bmux_tui::paint::PaintCx;
 use bmux_tui_runtime::{Lifecycle, Update};
 
 use crate::msg::Msg;
-use crate::state::{App, Modal, Page};
+use crate::panes::PaneId;
+use crate::state::{App, Modal};
 
 fn client() -> Client {
     Client::new(&Profile {
@@ -91,6 +92,40 @@ fn failure() -> Failure {
     }
 }
 
+/// Where a pane is on screen.
+fn place(app: &App, pane: PaneId) -> Option<Rect> {
+    let layout = app.panes.layout.borrow();
+    let body = app.panes.body;
+    let rect = layout.arrangement()?.panel(&pane)?.rect;
+    Some(Rect::new(
+        rect.x + body.x,
+        rect.y + body.y,
+        rect.width,
+        rect.height,
+    ))
+}
+
+fn mouse(app: &mut App, kind: MouseEventKind, x: u16, y: u16) -> Update<Msg> {
+    app.on_event(&Event::Mouse(MouseEvent::new(kind, Point::new(x, y))))
+}
+
+/// Press at `from`, move to `to`, and let go there.
+fn drag(app: &mut App, from: (u16, u16), to: (u16, u16)) {
+    let left = MouseButton::Left;
+    mouse(app, MouseEventKind::Down(left), from.0, from.1);
+    // In steps, as a hand does; the first ones only start the drag.
+    for i in 1..=4 {
+        let step = |a: u16, b: u16| {
+            u16::try_from((i32::from(a) * (4 - i) + i32::from(b) * i) / 4).unwrap()
+        };
+        let (x, y) = (step(from.0, to.0), step(from.1, to.1));
+        mouse(app, MouseEventKind::Drag(left), x, y);
+        screen(app);
+    }
+    mouse(app, MouseEventKind::Up(left), to.0, to.1);
+    screen(app);
+}
+
 /// An app started in `env` ("" for the default) with everything loaded.
 fn started(toml: &str, env: &str) -> App {
     let config = config(toml);
@@ -133,6 +168,15 @@ fn press(app: &mut App, keys: &str) -> Update<Msg> {
             ("enter", ..) => KeyCode::Enter,
             ("esc", ..) => KeyCode::Escape,
             ("tab", ..) => KeyCode::Tab,
+            ("^w", ..) => {
+                let ctrl = Modifiers {
+                    ctrl: true,
+                    ..Modifiers::NONE
+                };
+                let key = KeyStroke::with_modifiers(KeyCode::Char('w'), ctrl);
+                last = app.on_event(&Event::Key(key));
+                continue;
+            }
             (_, Some(c), None) => KeyCode::Char(c),
             _ => panic!("no key {key}"),
         };
@@ -222,11 +266,16 @@ async fn failures_fill_in_and_lead_to_a_traceback_and_its_log() {
     );
     let update = press(&mut app, "l");
     assert_eq!(update.subscriptions.len(), 1);
-    let scope = &app.log().unwrap().scope;
+    let scope = &app.log.as_ref().unwrap().scope;
     assert_eq!(scope.call_id.as_deref(), Some("fc-1"));
     assert_eq!(scope.function_id.as_deref(), Some("fu-ship"));
+    // The log opened beside the traceback, and closing it goes back there.
+    assert_shows(&mut app, &["Traceback", "Log", "Failed calls"]);
     press(&mut app, "esc");
-    assert!(matches!(app.pages.last(), Some(Page::Failure { .. })));
+    assert_eq!(app.pane, PaneId::Traceback);
+    press(&mut app, "esc");
+    assert_eq!(app.pane, PaneId::Calls);
+    assert!(app.traceback.is_none() && app.log.is_none());
 }
 
 #[tokio::test]
@@ -269,7 +318,7 @@ async fn a_new_sweep_replaces_the_old_only_when_complete() {
 async fn logs_follow_filter_and_ignore_closed_ones() {
     let mut app = started("", "");
     press(&mut app, "l");
-    let id = app.log().unwrap().id;
+    let id = app.log.as_ref().unwrap().id;
     let line = |text: &str, source| LogLine {
         time: 1.0,
         source,
@@ -297,7 +346,7 @@ async fn logs_follow_filter_and_ignore_closed_ones() {
     assert!(!screen(&mut app).contains("other log"));
     // While typing a filter, keys are text.
     press(&mut app, "/ s h i p enter");
-    assert_eq!(app.log().unwrap().counts(), (2, 3));
+    assert_eq!(app.log.as_ref().unwrap().counts(), (2, 3));
     app.on_message(Msg::LogEnded(id, None));
     assert_shows(&mut app, &["finished"]);
     let update = press(&mut app, "esc");
@@ -372,7 +421,7 @@ async fn rolling_back_needs_a_deployment_modal_allows() {
     let mut app = started("", "dev");
     press(&mut app, "R");
     assert!(app.modal.is_none());
-    press(&mut app, "tab j j R");
+    press(&mut app, "tab tab R");
     assert_shows(&mut app, &["Modal cannot roll back to that one"]);
     press(&mut app, "j R");
     assert_shows(&mut app, &["Roll orders back to v1?"]);
@@ -457,7 +506,7 @@ async fn containers_and_errors_show() {
     assert_shows(&mut app, &["ta-1", "pending"]);
     press(&mut app, "enter");
     assert_eq!(
-        app.log().unwrap().scope.container_id.as_deref(),
+        app.log.as_ref().unwrap().scope.container_id.as_deref(),
         Some("ta-1")
     );
 }
@@ -494,8 +543,170 @@ async fn clicks_select_and_run_what_they_hit() {
 }
 
 #[tokio::test]
+async fn panes_are_dragged_anywhere_and_stacked() {
+    let mut app = started("", "dev");
+    screen(&mut app);
+    let before = |app: &App, a, b| place(app, a).unwrap().x < place(app, b).unwrap().x;
+    assert!(before(&app, PaneId::Apps, PaneId::Functions));
+    // By its title, to the right edge of the functions.
+    let (from, to) = (
+        place(&app, PaneId::Apps).unwrap(),
+        place(&app, PaneId::Functions).unwrap(),
+    );
+    drag(
+        &mut app,
+        (from.x + 3, from.y),
+        (to.right() - 3, to.y + to.height / 2),
+    );
+    let shown = screen(&mut app);
+    assert!(before(&app, PaneId::Functions, PaneId::Apps), "{shown}");
+
+    // Onto another's title: they share a place, behind tabs.
+    let (from, to) = (
+        place(&app, PaneId::Deployments).unwrap(),
+        place(&app, PaneId::Functions).unwrap(),
+    );
+    drag(&mut app, (from.x + 3, from.y), (to.x + 8, to.y));
+    let stack = app.panes.layout.borrow().stack_of(&PaneId::Functions);
+    assert_eq!(stack.len(), 2, "{stack:?}");
+    // Nothing moved is lost by resetting.
+    press(&mut app, "^w =");
+    screen(&mut app);
+    assert!(before(&app, PaneId::Apps, PaneId::Functions));
+    assert!(place(&app, PaneId::Deployments).is_some());
+}
+
+#[tokio::test]
+async fn panes_resize_minimize_maximize_and_close_from_the_keyboard() {
+    let mut app = started("", "dev");
+    screen(&mut app);
+    let width = |app: &App| place(app, PaneId::Apps).unwrap().width;
+    let start = width(&app);
+    press(&mut app, "^w >");
+    screen(&mut app);
+    assert!(width(&app) > start);
+
+    press(&mut app, "^w o");
+    screen(&mut app);
+    assert_eq!(width(&app), 130);
+    assert!(place(&app, PaneId::Functions).is_none());
+    // Escape first undoes that.
+    press(&mut app, "esc");
+    screen(&mut app);
+    assert!(place(&app, PaneId::Functions).is_some());
+
+    assert_eq!(app.pane, PaneId::Apps);
+    press(&mut app, "^w c");
+    assert_shows(&mut app, &["Apps can't be closed"]);
+    press(&mut app, "^w l");
+    assert_ne!(app.pane, PaneId::Apps);
+    press(&mut app, "^w h");
+    assert_eq!(app.pane, PaneId::Apps);
+    press(&mut app, "tab");
+    assert_eq!(app.pane, PaneId::Functions);
+    press(&mut app, "^w c");
+    screen(&mut app);
+    assert!(place(&app, PaneId::Functions).is_none());
+    // The keyboard goes to the pane that took its place.
+    assert_eq!(app.pane, PaneId::Deployments);
+    // Going there brings it back, as does the layout menu.
+    press(&mut app, "esc enter");
+    screen(&mut app);
+    assert!(place(&app, PaneId::Functions).is_some());
+    press(&mut app, "^w c ^w r");
+    assert_shows(
+        &mut app,
+        &["Layout", "● Deployments", "Put every pane back"],
+    );
+    press(&mut app, "enter");
+    screen(&mut app);
+    assert!(place(&app, PaneId::Functions).is_some());
+
+    press(&mut app, "1 ^w L");
+    screen(&mut app);
+    assert!(place(&app, PaneId::Apps).unwrap().x > 10);
+}
+
+#[tokio::test]
+async fn a_minimized_pane_gives_up_the_keyboard_until_wanted() {
+    let mut app = started("", "dev");
+    screen(&mut app);
+    press(&mut app, "^w z");
+    screen(&mut app);
+    assert_ne!(app.pane, PaneId::Apps);
+    press(&mut app, "1");
+    screen(&mut app);
+    assert_eq!(app.pane, PaneId::Apps);
+    assert!(place(&app, PaneId::Apps).unwrap().width > 20);
+}
+
+#[tokio::test]
+async fn a_log_stays_open_beside_other_screens() {
+    let mut app = started("", "dev");
+    press(&mut app, "l");
+    screen(&mut app);
+    let (log, apps) = (
+        place(&app, PaneId::Log).unwrap(),
+        place(&app, PaneId::Apps).unwrap(),
+    );
+    assert!(log.y > apps.y && apps.height > 4 && log.height > apps.height);
+    let update = press(&mut app, "3");
+    assert_eq!(update.cancelled_subscriptions, []);
+    screen(&mut app);
+    assert!(place(&app, PaneId::Log).is_some() && place(&app, PaneId::Containers).is_some());
+    // Its close control closes the log itself.
+    press(&mut app, "tab");
+    assert_eq!(app.pane, PaneId::Log);
+    let shown = screen(&mut app);
+    let y = usize::from(place(&app, PaneId::Log).unwrap().y);
+    let title = shown.lines().nth(y).unwrap();
+    let x = title.chars().position(|c| c == '×').unwrap();
+    let left = MouseButton::Left;
+    let (x, y) = (u16::try_from(x).unwrap(), u16::try_from(y).unwrap());
+    let mut update = mouse(&mut app, MouseEventKind::Down(left), x, y);
+    update = update.merge(mouse(&mut app, MouseEventKind::Up(left), x, y));
+    assert!(app.log.is_none());
+    assert_eq!(update.cancelled_subscriptions.len(), 1);
+}
+
+#[tokio::test]
+async fn the_wheel_scrolls_what_is_under_it() {
+    let mut app = started("", "dev");
+    screen(&mut app);
+    let at = place(&app, PaneId::Functions).unwrap();
+    mouse(&mut app, MouseEventKind::ScrollDown, at.x + 4, at.y + 2);
+    assert_eq!(app.pane, PaneId::Apps);
+    assert_eq!(app.cursor(PaneId::Functions).selected, 1);
+    assert_eq!(app.cursor(PaneId::Apps).selected, 0);
+}
+
+#[tokio::test]
+async fn half_a_binding_shows_what_can_follow() {
+    let mut app = started("", "dev");
+    press(&mut app, "^w");
+    assert_shows(&mut app, &["maximize", "move left"]);
+    press(&mut app, "esc");
+    assert_eq!(app.pending, []);
+    // A key that does not continue it does what it always does.
+    press(&mut app, "^w 3");
+    assert_eq!(app.pane, PaneId::Containers);
+}
+
+#[tokio::test]
+async fn a_narrow_terminal_shows_one_pane_at_a_time() {
+    let mut app = started("", "dev");
+    let screen = screen_at(&mut app, 80, 24);
+    assert!(screen.contains("billing") && !screen.contains("pack"));
+    press(&mut app, "tab");
+    let screen = screen_at(&mut app, 80, 24);
+    assert!(screen.contains("pack") && !screen.contains("billing"));
+}
+
+#[tokio::test]
 async fn every_page_draws_at_any_size() {
-    for keys in ["", "2", "3", "l", "?", "e", "X", "tab", "/"] {
+    for keys in [
+        "", "2", "3", "l", "?", "e", "X", "tab", "/", "^w", "^w r", "^w o", "^w z",
+    ] {
         for (width, height) in [(1, 1), (60, 12), (61, 13), (80, 24), (220, 60)] {
             let mut app = started("", "");
             press(&mut app, keys);

@@ -46,6 +46,8 @@ pub struct UiConfig {
     pub color: ColorMode,
     /// Glyphs.
     pub glyphs: GlyphMode,
+    /// Remember where panes are between runs.
+    pub remember_layout: bool,
     /// How far back to count calls and failures at first (`24h`, `7d`).
     pub window: String,
     /// Seconds between reloads of apps and containers.
@@ -69,6 +71,7 @@ impl Default for UiConfig {
             theme: "vault".to_owned(),
             color: ColorMode::default(),
             glyphs: GlyphMode::default(),
+            remember_layout: true,
             window: "24h".to_owned(),
             refresh_secs: 15,
             stats_refresh_secs: 300,
