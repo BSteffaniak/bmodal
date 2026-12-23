@@ -24,6 +24,7 @@ macro_rules! read {
     }};
 }
 
+pub mod feeds;
 pub mod format;
 pub mod logs;
 pub mod models;

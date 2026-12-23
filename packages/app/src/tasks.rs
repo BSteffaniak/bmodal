@@ -7,8 +7,8 @@
 use std::future::Future;
 use std::time::Duration;
 
+use bmodal_client::feeds::{Attention, Feed};
 use bmodal_client::logs::LogScope;
-use bmodal_client::models::App;
 use bmodal_client::{Client, ClientError, Window};
 use bmodal_config::LoadOptions;
 use bmux_tui_runtime::{Command, CommandKey, Subscription, SubscriptionKey};
@@ -45,15 +45,57 @@ pub fn environments(client: Client, epoch: u64) -> Command<Msg> {
     })
 }
 
-pub fn apps(client: Client, epoch: u64, environment: String) -> Command<Msg> {
-    command("apps", async move {
-        Msg::Apps(epoch, text(client.apps(&environment).await))
+/// Pass a feed on until it ends, as messages.
+fn feed<T: Send + 'static>(
+    key: &'static str,
+    mut feed: Feed<T>,
+    msg: impl Fn(T) -> Msg + Send + 'static,
+) -> Subscription<Msg> {
+    Subscription::new(SubscriptionKey::new(key), move |tx| async move {
+        while let Some(item) = feed.next().await {
+            if tx.send(msg(item)).await.is_err() {
+                return;
+            }
+        }
     })
 }
 
-pub fn containers(client: Client, epoch: u64, environment: String) -> Command<Msg> {
-    command("containers", async move {
-        Msg::Containers(epoch, text(client.containers(&environment, None).await))
+pub fn apps(client: &Client, epoch: u64, env: String, attention: &Attention) -> Subscription<Msg> {
+    feed("apps", client.apps_feed(env, attention), move |apps| {
+        Msg::Apps(epoch, text(apps))
+    })
+}
+
+pub fn containers(
+    client: &Client,
+    epoch: u64,
+    env: String,
+    attention: &Attention,
+) -> Subscription<Msg> {
+    let containers = client.containers_feed(env, attention);
+    feed("containers", containers, move |containers| {
+        Msg::Containers(epoch, text(containers))
+    })
+}
+
+/// Failure counts of every app; `id` tells this feed's messages from those
+/// of one for another window or environment.
+pub fn failing(
+    client: &Client,
+    id: u64,
+    env: String,
+    span: Duration,
+    attention: &Attention,
+) -> Subscription<Msg> {
+    let failures = client.failures_feed(env, span, attention);
+    feed("failing", failures, move |event| Msg::Failing(id, event))
+}
+
+/// Send `msg` after `delay`, unless one is already on its way.
+pub fn later(key: &'static str, delay: Duration, msg: fn() -> Msg) -> Command<Msg> {
+    Command::start_if_idle(CommandKey::new(key), async move {
+        tokio::time::sleep(delay).await;
+        Some(msg())
     })
 }
 
@@ -90,23 +132,6 @@ pub fn failures(
             .failures(&app_id, &function_id, Window::last(span), limit)
             .await;
         Msg::Failures(function_id, text(result))
-    })
-}
-
-/// The failure count subscription's key.
-pub const SWEEP: &str = "sweep";
-
-/// Failure counts of every app in `apps`.
-pub fn sweep(client: &Client, id: u64, apps: &[App], span: Duration) -> Subscription<Msg> {
-    let stats = client.stats(apps, Window::last(span));
-    Subscription::new(SubscriptionKey::new(SWEEP), move |tx| async move {
-        let mut stats = std::pin::pin!(stats);
-        while let Some(app) = stats.next().await {
-            if tx.send(Msg::Stats(id, app)).await.is_err() {
-                return;
-            }
-        }
-        let _ = tx.send(Msg::StatsDone(id)).await;
     })
 }
 

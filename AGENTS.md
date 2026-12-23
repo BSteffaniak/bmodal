@@ -37,6 +37,11 @@ neutral names (`example.com`, `orders`, `ap-abcdefghABCDEFGH123456`).
   `PanelLayout`, with chrome drawn and driven by `PanelLayoutComponent`. A
   view paints only the body it is given. Never draw a fixed panel; only
   dialogs float over the panes.
+- What changes on the server reaches the app as a feed
+  (`bmodal_client::feeds`): subscribe, hold its `Attention`, react to what it
+  says. Whether a feed is pushed or asks again now and then is decided there
+  and nowhere else; the app never has a refresh timer. When Modal offers a
+  push for something, change the feed's one method.
 - Every write goes through `App::ask` (TUI) or `Context::confirm` (CLI):
   read-only refuses it, protected environments need their name typed.
 - NEVER test a write against a real workspace. Tests use a closed local port.

@@ -8,17 +8,21 @@ use bmux_tui::paint::PaintCx;
 use bmux_tui::terminal::Terminal;
 use bmux_tui::terminal_io::{TerminalGuard, terminal_size};
 use bmux_tui_runtime::{
-    MessageKey, Program, Runtime, RuntimeConfig, RuntimeError, RuntimeEvent, TerminalInput,
-    TerminalPresenter, Update,
+    Program, Runtime, RuntimeConfig, RuntimeError, RuntimeEvent, TerminalInput, TerminalPresenter,
+    Update,
 };
 
 use crate::msg::Msg;
 use crate::output::Output;
 use crate::state::App;
+use crate::tasks::later;
 use crate::view::render;
 
-/// Ticks a second.
+/// Ticks a second, while anything moves.
 pub const TICKS: u64 = 8;
+const TICK: Duration = Duration::from_millis(1000 / TICKS);
+/// How often ages on screen are brought up to date.
+const CLOCK: Duration = Duration::from_secs(30);
 
 /// Errors from the TUI.
 #[derive(Debug, thiserror::Error)]
@@ -43,11 +47,22 @@ impl Program for ModalProgram {
     type Error = std::io::Error;
 
     fn update(&mut self, event: RuntimeEvent<Msg>) -> Result<Update<Msg>, std::io::Error> {
-        Ok(match event {
+        let update = match event {
             RuntimeEvent::Terminal(event) => self.app.on_event(&event),
             RuntimeEvent::Message(Msg::InputError(error)) => return Err(error),
             RuntimeEvent::Message(msg) => self.app.on_message(msg),
             RuntimeEvent::Timer(_) => Update::none(),
+        };
+        // Time only passes while something on screen shows it.
+        let update = if self.app.is_moving() {
+            update.with_command(later("tick", TICK, || Msg::Tick))
+        } else {
+            update
+        };
+        Ok(if self.app.focused {
+            update.with_command(later("clock", CLOCK, || Msg::Clock))
+        } else {
+            update
         })
     }
 }
@@ -105,23 +120,11 @@ async fn run_in_terminal(
     let presenter = TerminalPresenter::new(terminal, render_program);
     let (runtime, handle) = Runtime::new(ModalProgram { app }, presenter, RuntimeConfig::default());
 
-    // Coalesced, so a slow frame never builds a backlog.
-    let tick_handle = handle.clone();
-    let ticker = tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(Duration::from_millis(1000 / TICKS)).await;
-            let sent = tick_handle.send_latest(MessageKey::new("tick"), Msg::Tick);
-            if sent.is_err() {
-                break;
-            }
-        }
-    });
     let _ = handle.try_send(Msg::Start);
 
     let mut input = TerminalInput::start::<ModalProgram>(handle, Msg::InputError);
     let result = Box::pin(runtime.run()).await;
     input.shutdown().await;
-    ticker.abort();
 
     match result {
         Ok(_) => Ok(()),

@@ -17,7 +17,7 @@ futures-util  = { workspace = true }
 serde         = { workspace = true }
 thiserror     = { workspace = true }
 time          = { workspace = true }
-tokio         = { workspace = true, features = ["time"] }
+tokio         = { workspace = true, features = ["macros", "sync", "time"] }
 tonic         = { workspace = true }
 
 [dev-dependencies]

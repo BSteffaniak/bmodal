@@ -2,6 +2,7 @@
 //! closed local port and background work never runs, so nothing here can
 //! reach Modal.
 
+use bmodal_client::feeds::FailuresEvent;
 use bmodal_client::format::Offset;
 use bmodal_client::logs::{LogLine, LogSource};
 use bmodal_client::models::{
@@ -234,6 +235,7 @@ async fn failures_fill_in_and_lead_to_a_traceback_and_its_log() {
     press(&mut app, "2");
     let id = app.sweep.id;
     assert!(app.sweep.running);
+    app.on_message(Msg::Failing(id, FailuresEvent::Started(1)));
     let answer = |functions| AppStats {
         app: "orders".to_owned(),
         functions,
@@ -243,9 +245,12 @@ async fn failures_fill_in_and_lead_to_a_traceback_and_its_log() {
         stats("pack", 0, 0),
         stats("sort", 9, 1),
     ];
-    app.on_message(Msg::Stats(id, answer(Ok(functions))));
-    app.on_message(Msg::Stats(id - 1, answer(Ok(vec![stats("stale", 99, 0)]))));
-    app.on_message(Msg::StatsDone(id));
+    app.on_message(Msg::Failing(id, FailuresEvent::App(answer(Ok(functions)))));
+    app.on_message(Msg::Failing(
+        id + 1,
+        FailuresEvent::App(answer(Ok(vec![stats("stale", 99, 0)]))),
+    ));
+    app.on_message(Msg::Failing(id, FailuresEvent::Complete));
     let names: Vec<_> = app.sweep.functions.iter().map(|f| &f.function).collect();
     assert_eq!(names, ["sort", "ship"]);
 
@@ -287,7 +292,7 @@ async fn the_worst_stays_selected_until_someone_chooses() {
             app: "orders".to_owned(),
             functions: Ok(vec![stats(name, failed, 0)]),
         };
-        app.on_message(Msg::Stats(app.sweep.id, stats));
+        app.on_message(Msg::Failing(app.sweep.id, FailuresEvent::App(stats)));
     };
     arrive(&mut app, "first", 1);
     arrive(&mut app, "worse", 5);
@@ -305,12 +310,18 @@ async fn a_new_sweep_replaces_the_old_only_when_complete() {
         app: "orders".to_owned(),
         functions: Ok(vec![stats(name, 1, 0)]),
     };
-    app.on_message(Msg::Stats(app.sweep.id, answer("old")));
-    app.on_message(Msg::StatsDone(app.sweep.id));
-    press(&mut app, "r");
-    app.on_message(Msg::Stats(app.sweep.id, answer("new")));
+    app.on_message(Msg::Failing(
+        app.sweep.id,
+        FailuresEvent::App(answer("old")),
+    ));
+    app.on_message(Msg::Failing(app.sweep.id, FailuresEvent::Complete));
+    app.on_message(Msg::Failing(app.sweep.id, FailuresEvent::Started(1)));
+    app.on_message(Msg::Failing(
+        app.sweep.id,
+        FailuresEvent::App(answer("new")),
+    ));
     assert_eq!(app.sweep.functions[0].function, "old");
-    app.on_message(Msg::StatsDone(app.sweep.id));
+    app.on_message(Msg::Failing(app.sweep.id, FailuresEvent::Complete));
     assert_eq!(app.sweep.functions[0].function, "new");
 }
 
@@ -722,4 +733,39 @@ async fn hints_and_quitting_follow_the_keymap() {
     assert_shows(&mut app, &["Q  quit"]);
     assert_eq!(press(&mut app, "q").lifecycle, Lifecycle::Continue);
     assert_eq!(press(&mut app, "Q").lifecycle, Lifecycle::Exit);
+}
+
+#[tokio::test]
+async fn each_screen_is_listened_to_once() {
+    let mut app = started("", "dev");
+    assert!(app.feeds.apps.is_some() && app.feeds.failing.is_none());
+    assert_eq!(press(&mut app, "2").subscriptions.len(), 1);
+    assert_eq!(press(&mut app, "3").subscriptions.len(), 1);
+    for key in ["1", "2", "3", "r"] {
+        assert_eq!(press(&mut app, key).subscriptions.len(), 0, "{key}");
+    }
+    // Another window needs other counts, another environment everything.
+    press(&mut app, "2");
+    let before = app.sweep.id;
+    assert_eq!(press(&mut app, "w").subscriptions.len(), 1);
+    assert_ne!(app.sweep.id, before);
+    press(&mut app, "e k");
+    assert_eq!(press(&mut app, "enter").subscriptions.len(), 1);
+    assert!(app.feeds.apps.is_none() && app.feeds.failing.is_some());
+}
+
+#[tokio::test]
+async fn time_stands_still_when_nothing_moves() {
+    let mut app = started("", "dev");
+    assert!(!app.is_moving());
+    press(&mut app, "T");
+    assert!(app.is_moving());
+    for _ in 0..100 {
+        app.on_message(Msg::Tick);
+    }
+    assert!(!app.is_moving() && app.toast.is_none());
+    press(&mut app, "r");
+    assert!(app.is_moving(), "a check shows until it is answered");
+    app.on_message(Msg::Apps(app.epoch, Ok(Vec::new())));
+    assert!(!app.apps.loading);
 }

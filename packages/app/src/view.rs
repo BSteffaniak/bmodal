@@ -174,6 +174,9 @@ fn summary(app: &App) -> String {
                 let (done, all) = sweep.progress;
                 let _ = write!(text, " · checking apps, {done} of {all}");
             }
+            if let Some(error) = sweep.error.as_ref().filter(|_| functions > 0) {
+                let _ = write!(text, " · not up to date: {error}");
+            }
             if let Some(first) = sweep.errors.first() {
                 let count = sweep.errors.len();
                 let _ = write!(text, " · {count} apps not read ({first})");
@@ -423,11 +426,7 @@ fn no_rows(app: &App, cx: &mut PaintCx<'_, '_>, area: Rect) {
             "Nothing is running",
         ),
         Tab::Apps => (app.apps.loading, &app.apps.error, "No apps"),
-        Tab::Failures => (
-            app.apps.loading || app.sweep.running,
-            &app.apps.error,
-            "Nothing failed",
-        ),
+        Tab::Failures => (app.sweep.running, &app.sweep.error, "Nothing failed"),
     };
     // Without an environment nothing else could load.
     let waiting = app.target.environment.is_none();

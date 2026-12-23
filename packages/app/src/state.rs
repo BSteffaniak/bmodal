@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use bmodal_client::feeds::Attention;
 use bmodal_client::format::{Offset, parse_span};
 use bmodal_client::logs::LogScope;
 use bmodal_client::models::{
@@ -179,6 +180,8 @@ pub struct Sweep {
     pub id: u64,
     /// Whether one is running.
     pub running: bool,
+    /// Why there are none.
+    pub error: Option<String>,
     /// Whether one has completed.
     pub complete: bool,
     /// Apps read so far, of how many.
@@ -288,6 +291,18 @@ pub enum Hit {
     Menu(usize),
 }
 
+/// The feeds of an environment, subscribed to as they are first needed and
+/// dropped with it.
+#[derive(Debug, Default)]
+pub struct Feeds {
+    /// Its apps.
+    pub apps: Option<Attention>,
+    /// Its containers.
+    pub containers: Option<Attention>,
+    /// Its failure counts.
+    pub failing: Option<Attention>,
+}
+
 /// The TUI's state.
 pub struct App {
     /// The connection.
@@ -312,6 +327,8 @@ pub struct App {
     pub workspace: Option<String>,
     /// The workspace's environments.
     pub environments: Load<Vec<Environment>>,
+    /// What is being listened to.
+    pub feeds: Feeds,
     /// Changes with the environment; answers for an earlier one are dropped.
     pub epoch: u64,
     /// How far back calls are counted.
@@ -350,10 +367,8 @@ pub struct App {
     pub filtering: bool,
     /// A passing message: its text, tone, and last tick.
     pub toast: Option<(String, Tone, u64)>,
-    /// Counts up eight times a second.
+    /// Counts up eight times a second while anything moves.
     pub tick: u64,
-    /// The tick of the last reload of lists, and of failure counts.
-    pub refreshed: (u64, u64),
     /// Whether the terminal window is in front.
     pub focused: bool,
     /// Numbers logs and sweeps.
@@ -396,6 +411,7 @@ impl App {
             target,
             workspace: None,
             environments: Load::default(),
+            feeds: Feeds::default(),
             epoch: 0,
             window: config.ui.window.clone(),
             config,
@@ -419,7 +435,6 @@ impl App {
             filtering: false,
             toast: None,
             tick: 0,
-            refreshed: (0, 0),
             focused: true,
             next_id: 0,
             hits: Vec::new(),

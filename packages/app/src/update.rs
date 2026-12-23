@@ -1,7 +1,10 @@
 //! Input and messages → state changes and background work.
 
+use std::time::Duration;
+
 use bmodal_client::Client;
 use bmodal_client::app_url;
+use bmodal_client::feeds::{Attention, FailuresEvent};
 use bmodal_client::logs::LogSource;
 use bmodal_client::models::FunctionStats;
 use bmodal_client::sort_worst_first;
@@ -21,7 +24,7 @@ use crate::msg::Msg;
 use crate::panes::{PaneId, RESIZE};
 use crate::program::TICKS;
 use crate::state::{
-    App, AppDetail, Cursor, Hit, Load, Modal, Sweep, Tab, Traceback, Write, window_span,
+    App, AppDetail, Cursor, Feeds, Hit, Load, Modal, Sweep, Tab, Traceback, Write, window_span,
 };
 use crate::{outside, tasks};
 
@@ -43,7 +46,8 @@ impl App {
             Event::Resize(_) => Update::redraw(),
             Event::Focus(focus) => {
                 self.focused = *focus == FocusEvent::Gained;
-                Update::none()
+                self.pay_attention();
+                Update::redraw()
             }
             _ => Update::none(),
         }
@@ -630,16 +634,18 @@ impl App {
         self.window = window;
         self.detail = None;
         self.calls = None;
+        self.forget_failures();
+        self.load_missing().merge(self.selection_moved())
+    }
+
+    /// Stop listening to failure counts and drop the ones there are.
+    fn forget_failures(&mut self) {
+        self.feeds.failing = None;
         self.sweep = Sweep {
-            id: self.sweep.id,
+            // A late answer must not be taken for the next feed's.
+            id: self.sweep.id + 1,
             ..Sweep::default()
         };
-        let update = self.load_missing().merge(self.selection_moved());
-        if self.sweep.running {
-            return update;
-        }
-        // One for the old window may still be running.
-        update.cancel_subscription(SubscriptionKey::new(tasks::SWEEP))
     }
 
     /// Work in another environment.
@@ -663,10 +669,8 @@ impl App {
         self.containers = Load::default();
         self.detail = None;
         self.calls = None;
-        self.sweep = Sweep {
-            id: self.sweep.id,
-            ..Sweep::default()
-        };
+        self.feeds = Feeds::default();
+        self.forget_failures();
         self.traceback = None;
         self.log = None;
         self.pane = self.tab.main();
@@ -674,13 +678,11 @@ impl App {
         for screen in &mut self.screens {
             screen.selected = None;
         }
-        // Apps are not loaded yet, so this starts no sweep to cancel.
         self.load_missing()
             .cancel_subscription(SubscriptionKey::new(tasks::LOG))
-            .cancel_subscription(SubscriptionKey::new(tasks::SWEEP))
     }
 
-    /// Start whatever the screen needs and has not asked for.
+    /// Listen to whatever the screen shows and is not listened to yet.
     fn load_missing(&mut self) -> Update<Msg> {
         let mut update = Update::redraw();
         let client = &self.client;
@@ -695,77 +697,86 @@ impl App {
         let Some(environment) = self.target.environment.clone() else {
             return update;
         };
-        let needs_apps = self.tab != Tab::Containers;
-        if needs_apps && self.apps.data.is_none() && !self.apps.loading {
-            self.apps.loading = true;
-            update = update.with_command(tasks::apps(client.clone(), self.epoch, environment));
-        } else if self.tab == Tab::Containers
-            && self.containers.data.is_none()
-            && !self.containers.loading
-        {
-            self.containers.loading = true;
-            let command = tasks::containers(client.clone(), self.epoch, environment);
-            update = update.with_command(command);
+        let ui = &self.config.ui;
+        let lists = Duration::from_secs(ui.refresh_secs);
+        match self.tab {
+            Tab::Apps if self.feeds.apps.is_none() => {
+                let attention = Attention::new(lists);
+                self.apps.loading = true;
+                let apps = tasks::apps(client, self.epoch, environment, &attention);
+                update = update.with_subscription(apps);
+                self.feeds.apps = Some(attention);
+            }
+            Tab::Containers if self.feeds.containers.is_none() => {
+                let attention = Attention::new(lists);
+                self.containers.loading = true;
+                let containers = tasks::containers(client, self.epoch, environment, &attention);
+                update = update.with_subscription(containers);
+                self.feeds.containers = Some(attention);
+            }
+            Tab::Failures if self.feeds.failing.is_none() => {
+                let attention = Attention::new(Duration::from_secs(ui.stats_refresh_secs));
+                self.sweep.running = true;
+                let (id, span) = (self.sweep.id, self.span());
+                let failing = tasks::failing(client, id, environment, span, &attention);
+                update = update.with_subscription(failing);
+                self.feeds.failing = Some(attention);
+            }
+            _ => {}
         }
-        if self.tab == Tab::Failures && !self.sweep.running && !self.sweep.complete {
-            update = update.merge(self.start_sweep());
-        }
+        self.pay_attention();
         update
     }
 
-    fn start_sweep(&mut self) -> Update<Msg> {
-        let Some(apps) = &self.apps.data else {
-            return Update::none();
-        };
-        let id = self.sweep.id + 1;
-        let live = apps.iter().filter(|a| a.state.is_live()).count();
-        let subscription = tasks::sweep(&self.client, id, apps, self.span());
-        self.sweep.id = id;
-        self.sweep.running = true;
-        self.sweep.progress = (0, live);
-        self.sweep.incoming = self.sweep.complete.then(Default::default);
-        self.refreshed.1 = self.tick;
-        Update::redraw().with_subscription(subscription)
+    /// Tell the feeds which of them anyone is looking at, and how fresh they
+    /// should be.
+    fn pay_attention(&self) {
+        let ui = &self.config.ui;
+        for (feed, tab, secs) in [
+            (&self.feeds.apps, Tab::Apps, ui.refresh_secs),
+            (&self.feeds.containers, Tab::Containers, ui.refresh_secs),
+            (&self.feeds.failing, Tab::Failures, ui.stats_refresh_secs),
+        ] {
+            if let Some(attention) = feed {
+                attention.set_within(Duration::from_secs(secs));
+                attention.set_looking(self.focused && self.tab == tab);
+            }
+        }
     }
 
-    /// Reload what is on screen.
+    /// Bring what is on screen up to date now.
     fn refresh(&mut self) -> Update<Msg> {
-        // A log reloads itself; asking again starts over after an error.
+        // A log keeps itself up to date; asking starts over after an error.
         if let Some(log) = self.log.as_ref().filter(|_| self.pane == PaneId::Log) {
             if log.live || log.loading {
                 return Update::none();
             }
             return self.open_log();
         }
-        let mut update = self.reload_lists();
         match self.tab {
             Tab::Apps => self.detail = None,
-            Tab::Failures => {
-                self.calls = None;
-                if !self.sweep.running {
-                    update = update.merge(self.start_sweep());
-                }
-            }
+            Tab::Failures => self.calls = None,
             Tab::Containers => {}
         }
-        update.merge(self.selection_moved())
+        self.check().merge(self.selection_moved())
     }
 
-    /// Ask for the screen's list again, keeping the current one meanwhile.
-    fn reload_lists(&mut self) -> Update<Msg> {
-        self.refreshed.0 = self.tick;
-        let Some(environment) = self.target.environment.clone() else {
-            return self.load_missing();
+    /// Have the screen's feed check for changes now.
+    fn check(&mut self) -> Update<Msg> {
+        // Whatever failed without a feed (the environments) is asked again.
+        let update = self.load_missing();
+        let (feed, loading) = match self.tab {
+            Tab::Apps => (&self.feeds.apps, &mut self.apps.loading),
+            Tab::Containers => (&self.feeds.containers, &mut self.containers.loading),
+            // One at a time: a check while counting would only repeat it.
+            Tab::Failures if self.sweep.running => return update,
+            Tab::Failures => (&self.feeds.failing, &mut self.sweep.running),
         };
-        let client = self.client.clone();
-        let command = if self.tab == Tab::Containers {
-            self.containers.loading = true;
-            tasks::containers(client, self.epoch, environment)
-        } else {
-            self.apps.loading = true;
-            tasks::apps(client, self.epoch, environment)
-        };
-        Update::redraw().with_command(command)
+        if let Some(attention) = feed {
+            *loading = true;
+            attention.check();
+        }
+        update
     }
 
     /// After rows changed under it: find the selected row again.
@@ -858,6 +869,7 @@ impl App {
                 }
             }
             Msg::Tick => self.on_tick(),
+            Msg::Clock => Update::redraw(),
             Msg::Config(loaded) => self.on_config(*loaded),
             Msg::Workspace(epoch, Ok(name)) if epoch == self.epoch => {
                 self.workspace = Some(name);
@@ -866,7 +878,7 @@ impl App {
             Msg::Environments(epoch, result) if epoch == self.epoch => self.on_environments(result),
             Msg::Apps(epoch, result) if epoch == self.epoch => {
                 self.apps.finish(result);
-                self.settle().merge(self.load_missing())
+                self.settle()
             }
             Msg::Containers(epoch, result) if epoch == self.epoch => {
                 self.containers.finish(result);
@@ -884,17 +896,8 @@ impl App {
                 }
                 Update::redraw()
             }
-            Msg::Stats(id, stats) if id == self.sweep.id => {
-                self.on_stats(stats);
-                self.settle()
-            }
-            Msg::StatsDone(id) if id == self.sweep.id => {
-                if let Some((functions, errors)) = self.sweep.incoming.take() {
-                    self.sweep.functions = functions;
-                    self.sweep.errors = errors;
-                }
-                self.sweep.running = false;
-                self.sweep.complete = true;
+            Msg::Failing(id, event) if id == self.sweep.id => {
+                self.on_failing(event);
                 self.settle()
             }
             Msg::Failures(function_id, result) => {
@@ -935,7 +938,7 @@ impl App {
                     Err(e) => self.say(e, Tone::Error),
                 };
                 self.detail = None;
-                self.reload_lists().merge(said).merge(self.settle())
+                self.check().merge(said).merge(self.settle())
             }
             // Late answers for an environment left behind.
             _ => Update::none(),
@@ -958,51 +961,57 @@ impl App {
         Update::redraw()
     }
 
-    fn on_stats(&mut self, stats: bmodal_client::AppStats) {
-        self.sweep.progress.0 += 1;
-        let (functions, errors) = match &mut self.sweep.incoming {
-            Some((functions, errors)) => (functions, errors),
-            None => (&mut self.sweep.functions, &mut self.sweep.errors),
-        };
-        match stats.functions {
-            Ok(list) => {
-                functions.extend(list.into_iter().filter(FunctionStats::has_failures));
-                sort_worst_first(functions);
+    fn on_failing(&mut self, event: FailuresEvent) {
+        let sweep = &mut self.sweep;
+        match event {
+            FailuresEvent::Started(apps) => {
+                sweep.running = true;
+                sweep.error = None;
+                sweep.progress = (0, apps);
+                // The first counts show as they come; later ones replace
+                // them once they are all in.
+                sweep.incoming = sweep.complete.then(Default::default);
             }
-            Err(e) => errors.push(format!("{}: {e}", stats.app)),
+            FailuresEvent::App(stats) => {
+                sweep.progress.0 += 1;
+                let (functions, errors) = match &mut sweep.incoming {
+                    Some((functions, errors)) => (functions, errors),
+                    None => (&mut sweep.functions, &mut sweep.errors),
+                };
+                match stats.functions {
+                    Ok(list) => {
+                        functions.extend(list.into_iter().filter(FunctionStats::has_failures));
+                        sort_worst_first(functions);
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", stats.app)),
+                }
+            }
+            FailuresEvent::Complete => {
+                if let Some((functions, errors)) = sweep.incoming.take() {
+                    sweep.functions = functions;
+                    sweep.errors = errors;
+                }
+                sweep.running = false;
+                sweep.complete = true;
+            }
+            FailuresEvent::Failed(e) => {
+                sweep.running = false;
+                sweep.error = Some(e.to_string());
+            }
         }
     }
 
     fn on_tick(&mut self) -> Update<Msg> {
         self.tick += 1;
-        let expired = self.toast.take_if(|t| t.2 <= self.tick).is_some();
-        let mut update = if expired || self.busy() {
-            Update::redraw()
-        } else {
-            Update::none()
-        };
-        // Nobody is looking: leave Modal alone.
-        if !self.focused {
-            return update;
-        }
-        let ui = &self.config.ui;
-        let (lists, stats) = (ui.refresh_secs * TICKS, ui.stats_refresh_secs * TICKS);
-        if self.tick - self.refreshed.0 >= lists {
-            update = update.merge(self.reload_lists());
-        }
-        if self.tab == Tab::Failures
-            && self.sweep.complete
-            && !self.sweep.running
-            && self.tick - self.refreshed.1 >= stats
-        {
-            update = update.merge(self.start_sweep());
-        }
-        update
+        self.toast.take_if(|t| t.2 <= self.tick);
+        Update::redraw()
     }
 
-    /// Whether a spinner is showing.
-    fn busy(&self) -> bool {
-        self.sweep.running
+    /// Whether something on screen changes as time passes: a spinner, or a
+    /// message that goes away.
+    pub fn is_moving(&self) -> bool {
+        self.toast.is_some()
+            || self.sweep.running
             || self.environments.loading
             || self.apps.loading
             || self.containers.loading
@@ -1052,6 +1061,7 @@ impl App {
         if let Some(window) = window {
             update = update.merge(self.set_window(window));
         }
+        self.pay_attention();
         update
     }
 
