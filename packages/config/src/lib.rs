@@ -242,6 +242,7 @@ pub fn load_with(options: &LoadOptions) -> Result<Loaded, ConfigError> {
 
     if let Some(user) = &options.user {
         let requirement = if std::env::var_os(CONFIG_ENV).is_some() {
+            must_exist(user)?;
             Requirement::Required
         } else {
             Requirement::Optional
@@ -270,12 +271,7 @@ pub fn load_with(options: &LoadOptions) -> Result<Loaded, ConfigError> {
         builder = builder.layer(project.display().to_string(), Layer::Text(text));
     }
     for (i, path) in options.explicit.iter().enumerate() {
-        if !path.is_file() {
-            return Err(ConfigError::Read {
-                path: path.clone(),
-                source: std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"),
-            });
-        }
+        must_exist(path)?;
         builder = builder.layer(
             format!("--config #{}", i + 1),
             Layer::File {
@@ -332,6 +328,17 @@ pub fn load_with(options: &LoadOptions) -> Result<Loaded, ConfigError> {
         config,
         sources,
         warnings,
+    })
+}
+
+/// A file someone named has to be there.
+fn must_exist(path: &Path) -> Result<(), ConfigError> {
+    if path.is_file() {
+        return Ok(());
+    }
+    Err(ConfigError::Read {
+        path: path.to_owned(),
+        source: std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"),
     })
 }
 
@@ -518,6 +525,11 @@ mod tests {
             .to_string();
             assert!(error.contains(expected), "{text:?}: {error}");
         }
+        let missing = load_with(&LoadOptions {
+            explicit: vec![dir.path().join("gone.toml")],
+            ..LoadOptions::default()
+        });
+        assert!(missing.unwrap_err().to_string().contains("gone.toml"));
     }
 
     #[test]

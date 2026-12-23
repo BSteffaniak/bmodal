@@ -22,3 +22,7 @@ tonic-prost-build = { workspace = true }
 
 [features]
 fail-on-warnings = []
+
+[package.metadata.cargo-machete]
+# Only the generated code names these.
+ignored = ["prost", "prost-types", "tonic-prost"]

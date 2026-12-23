@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use anyhow::{Context as _, bail};
 use bmodal_client::format::{Offset, ago, datetime, log_time, now, parse_span, parse_when};
-use bmodal_client::logs::{LogLine, LogScope};
+use bmodal_client::logs::{LogLine, LogPage, LogScope};
 use bmodal_client::models::{Failure, FunctionStats};
 use bmodal_client::{Client, MAX_LOG_WINDOW, MAX_STATS_WINDOW, Window, sort_worst_first};
 use bmodal_config::{LoadOptions, Profile, Target};
@@ -422,7 +422,7 @@ impl Context {
             search: args.search,
             ..self.client.resolve(&args.target, &environment).await?.scope
         };
-        let lines = if since.is_none() && until.is_none() {
+        let LogPage { lines, newest } = if since.is_none() && until.is_none() {
             self.client.tail(&scope, args.tail.unwrap_or(100)).await?
         } else {
             let until = until.unwrap_or_else(SystemTime::now);
@@ -443,8 +443,7 @@ impl Context {
             self.print_log(line, args.timestamps)?;
         }
         if args.follow {
-            let after = lines.last().map_or(0.0, |l| l.time);
-            let mut stream = std::pin::pin!(self.client.follow(scope, after));
+            let mut stream = std::pin::pin!(self.client.follow(scope, newest));
             while let Some(line) = stream.next().await {
                 self.print_log(&line?, args.timestamps)?;
             }

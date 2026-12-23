@@ -41,7 +41,7 @@ use bmodal_proto::api;
 use futures_util::{Stream, StreamExt, stream};
 
 pub use bmodal_proto::CLIENT_VERSION;
-use logs::{Assembler, LogEntry, LogLine, LogScope, LogSource, TRACEBACK};
+use logs::{Assembler, LogEntry, LogLine, LogPage, LogScope, LogSource, TRACEBACK};
 use models::{
     App, AppState, Call, Container, Deployment, Environment, Failure, FailureReport, FunctionStats,
     Timestamp,
@@ -58,8 +58,10 @@ pub const MAX_LOG_WINDOW: Duration = Duration::from_hours(35 * 24);
 const FETCH_LIMIT: u32 = 20_000;
 /// Requests in flight at once when asking about many things.
 const CONCURRENCY: usize = 16;
-/// How long the server holds a log stream open.
-const STREAM_SECS: f32 = 55.0;
+/// How long the server holds a log stream open: for an app, for a call or
+/// container (which may finish, and that is only checked between streams),
+/// and to pick up the last lines of one that has.
+const STREAM_SECS: (f32, f32, f32) = (55.0, 10.0, 2.0);
 
 /// Errors from Modal's API.
 #[derive(Debug, thiserror::Error)]
@@ -447,7 +449,7 @@ impl Client {
             call_id: Some(call_id),
             ..LogScope::app(app_id)
         };
-        let lines = self.logs(&scope, window, 2000).await?;
+        let lines = self.logs(&scope, window, 2000).await?.lines;
         // Without interleaved stdout; fall back to it for programs that
         // print their own tracebacks there.
         let stderr: Vec<LogLine> = lines
@@ -471,7 +473,7 @@ impl Client {
     /// # Errors
     ///
     /// * [`ClientError`] if a request fails
-    pub async fn logs(&self, scope: &LogScope, window: Window, limit: u32) -> Result<Vec<LogLine>> {
+    pub async fn logs(&self, scope: &LogScope, window: Window, limit: u32) -> Result<LogPage> {
         Ok(assemble(&self.entries(scope, window, limit).await?))
     }
 
@@ -481,7 +483,7 @@ impl Client {
     /// # Errors
     ///
     /// * [`ClientError`] if a request fails
-    pub async fn tail(&self, scope: &LogScope, limit: u32) -> Result<Vec<LogLine>> {
+    pub async fn tail(&self, scope: &LogScope, limit: u32) -> Result<LogPage> {
         if let Some(started) = self.started(scope).await? {
             let mut window = Window::last(MAX_LOG_WINDOW);
             window.since = window.since.max(started);
@@ -536,9 +538,8 @@ impl Client {
         Ok(found.into_values().skip(skip).collect())
     }
 
-    /// Lines as they are logged after the time `after` (that of the last
-    /// line already shown), until the app, call or container finishes.
-    /// Reconnects by itself.
+    /// Lines as they are logged after `after` ([`LogPage::newest`]), until
+    /// the app, call or container finishes. Reconnects by itself.
     pub fn follow(
         &self,
         scope: LogScope,
@@ -553,6 +554,7 @@ impl Client {
             assembler: Assembler::default(),
             ready: Vec::new().into_iter(),
             failures: 0,
+            last: false,
             done: false,
         };
         stream::unfold(state, |mut state| async move {
@@ -651,6 +653,8 @@ struct Follow {
     assembler: Assembler,
     ready: std::vec::IntoIter<LogLine>,
     failures: u32,
+    /// Whether the open stream is the last one.
+    last: bool,
     done: bool,
 }
 
@@ -678,7 +682,14 @@ impl Follow {
     /// Receive one batch, or (re)open the stream.
     async fn step(&mut self) -> Result<()> {
         let Some(open) = &mut self.open else {
-            let request = stream_request(&self.scope, &self.last_entry);
+            self.last = self.client.finished(&self.scope).await?;
+            let bounded = self.scope.call_id.is_some() || self.scope.container_id.is_some();
+            let seconds = match (self.last, bounded) {
+                (true, _) => STREAM_SECS.2,
+                (_, true) => STREAM_SECS.1,
+                _ => STREAM_SECS.0,
+            };
+            let request = stream_request(&self.scope, &self.last_entry, seconds);
             let response = self.client.stub.clone().app_get_logs(request).await?;
             self.open = Some(response.into_inner());
             return Ok(());
@@ -698,7 +709,7 @@ impl Follow {
         } else {
             // The server closes the stream every so often.
             self.open = None;
-            self.done = self.client.finished(&self.scope).await?;
+            self.done = self.last;
         }
         if self.done || self.open.is_none() {
             self.assembler.flush(&mut lines);
@@ -708,13 +719,16 @@ impl Follow {
     }
 }
 
-fn assemble(entries: &[LogEntry]) -> Vec<LogLine> {
+fn assemble(entries: &[LogEntry]) -> LogPage {
     let (mut assembler, mut lines) = (Assembler::default(), Vec::new());
     for entry in entries {
         assembler.push(entry, &mut lines);
     }
     assembler.flush(&mut lines);
-    lines
+    LogPage {
+        lines,
+        newest: entries.iter().map(|e| e.time).fold(0.0, f64::max),
+    }
 }
 
 /// Order functions by failures, then container errors, then calls.
@@ -752,11 +766,11 @@ fn fetch_request(
     }
 }
 
-fn stream_request(scope: &LogScope, last_entry: &str) -> api::AppGetLogsRequest {
+fn stream_request(scope: &LogScope, last_entry: &str, seconds: f32) -> api::AppGetLogsRequest {
     let text = |value: &Option<String>| value.clone().unwrap_or_default();
     api::AppGetLogsRequest {
         app_id: scope.app_id.clone(),
-        timeout: STREAM_SECS,
+        timeout: seconds,
         last_entry_id: last_entry.to_owned(),
         function_id: text(&scope.function_id),
         function_call_id: text(&scope.call_id),
@@ -798,6 +812,27 @@ mod tests {
         sort_worst_first(&mut list);
         let names: Vec<_> = list.iter().map(|s| s.function.as_str()).collect();
         assert_eq!(names, ["bad", "crashy", "busy", "idle"]);
+    }
+
+    #[test]
+    fn a_page_is_followed_from_its_newest_entry() {
+        let entry = |time, container: &str, data: &str| LogEntry {
+            id: String::new(),
+            time,
+            source: LogSource::Stdout,
+            container_id: container.to_owned(),
+            call_id: String::new(),
+            data: data.to_owned(),
+        };
+        let page = assemble(&[
+            entry(1.0, "ta-1", "unfinished"),
+            entry(2.0, "ta-2", "whole\n"),
+            entry(3.0, "ta-1", " line"),
+        ]);
+        // The last line began before the one above it.
+        let texts: Vec<_> = page.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["whole", "unfinished line"]);
+        assert!((page.newest - 3.0).abs() < f64::EPSILON);
     }
 
     #[test]

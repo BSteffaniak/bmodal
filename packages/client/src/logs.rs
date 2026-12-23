@@ -94,12 +94,21 @@ pub(crate) fn entries(batch: api::TaskLogsBatch) -> impl Iterator<Item = LogEntr
         .filter(|item| !item.data.is_empty())
         .map(move |item| LogEntry {
             id: entry_id.clone(),
-            time: item.timestamp,
+            time: exact_time(&item),
             source: LogSource::from_wire(item.file_descriptor),
             container_id: task_id.clone(),
             call_id: item.function_call_id,
             data: item.data,
         })
+}
+
+/// When an entry was logged. Requests round `timestamp` differently, which
+/// would make an entry seem newer than itself; the nanoseconds agree.
+const fn exact_time(item: &api::TaskLogs) -> Timestamp {
+    if item.timestamp_ns == 0 {
+        return item.timestamp;
+    }
+    std::time::Duration::from_nanos(item.timestamp_ns).as_secs_f64()
 }
 
 /// One line of a log.
@@ -115,6 +124,16 @@ pub struct LogLine {
     pub call_id: String,
     /// The text, without control sequences.
     pub text: String,
+}
+
+/// The end of a log.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LogPage {
+    /// Oldest first.
+    pub lines: Vec<LogLine>,
+    /// When its newest entry was logged, to follow it from. Later than the
+    /// last line, which has the time its first piece came.
+    pub newest: Timestamp,
 }
 
 /// Joins entries into lines, keeping each container's streams apart.
@@ -269,6 +288,18 @@ mod tests {
             ]),
             ["cut off", "new call"]
         );
+    }
+
+    #[test]
+    fn an_entry_has_one_time_however_it_was_requested() {
+        let item = |timestamp| api::TaskLogs {
+            data: "x".to_owned(),
+            timestamp,
+            timestamp_ns: 1_700_000_000_123_456_789,
+            ..Default::default()
+        };
+        let time = |timestamp| exact_time(&item(timestamp)).to_bits();
+        assert_eq!(time(1_700_000_000.123_456), time(1_700_000_000.123_457));
     }
 
     #[test]

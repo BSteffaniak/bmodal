@@ -143,7 +143,6 @@ dependencies = [
  "bmodal_config",
  "bmodal_proto",
  "futures-util",
- "prost-types",
  "serde",
  "thiserror",
  "time",

@@ -117,10 +117,14 @@ pub const LOG: &str = "log";
 pub fn log(client: Client, id: u64, scope: LogScope, tail: u32) -> Subscription<Msg> {
     Subscription::new(SubscriptionKey::new(LOG), move |tx| async move {
         let page = client.tail(&scope, tail).await;
-        let shown = page.iter().flatten();
-        let after = shown.map(|l| l.time).fold(0.0, f64::max);
+        let after = page.as_ref().map_or(0.0, |page| page.newest);
         let failed = page.is_err();
-        if tx.send(Msg::LogLoaded(id, text(page))).await.is_err() || failed {
+        if tx
+            .send(Msg::LogLoaded(id, text(page).map(|p| p.lines)))
+            .await
+            .is_err()
+            || failed
+        {
             return;
         }
         // In batches: a busy app logs far more often than the screen draws.
