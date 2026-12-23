@@ -75,8 +75,8 @@
           # One hash per git revision in Cargo.lock. After `cargo update` moves
           # an upstream crate, `nix build` reports the new hash to paste here.
           outputHashes = {
-            "bmux_color-0.0.1-alpha.5" = "sha256-fukfd4xekHeXpx4Vwr3CaoUB6AoRTlDn1xkxTGiXxVA=";
-            "switchy_async-0.6.0" = "sha256-5whsRzxR/ZcRHqDWRy9aUud6O/3/VDvzxz7sB1pC9qc=";
+            "bmux_color-0.0.1-alpha.5" = "sha256-e7GgBIn0LTq/wpKXC5vGfS5TmKLZIXL83JUBXd+vkFc=";
+            "switchy_async-0.6.0" = "sha256-gowYKpBO3PRkN8/EjH7KLRpQzKyntFC0BB5Lj3ubsZc=";
           };
         };
 

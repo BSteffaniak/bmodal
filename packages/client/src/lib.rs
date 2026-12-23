@@ -24,6 +24,10 @@ macro_rules! read {
     }};
 }
 
+// For its `tokio` feature: bmux_feeds keeps time with switchy_async, which then
+// uses the Tokio runtime the requests run on.
+use switchy_async as _;
+
 pub mod feeds;
 pub mod format;
 pub mod logs;

@@ -13,8 +13,10 @@ version.workspace    = true
 [dependencies]
 bmodal_config = { workspace = true }
 bmodal_proto  = { workspace = true }
+bmux_feeds    = { workspace = true }
 futures-util  = { workspace = true }
 serde         = { workspace = true }
+switchy_async = { workspace = true, features = ["tokio"] }
 thiserror     = { workspace = true }
 time          = { workspace = true }
 tokio         = { workspace = true, features = ["macros", "sync", "time"] }
@@ -29,6 +31,7 @@ tokio = { workspace = true, features = [
 
 [features]
 fail-on-warnings = [
+    "bmux_feeds/fail-on-warnings",
     "bmodal_config/fail-on-warnings",
     "bmodal_proto/fail-on-warnings",
 ]
