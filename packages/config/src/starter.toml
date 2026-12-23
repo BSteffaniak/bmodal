@@ -1,0 +1,45 @@
+# bmodal configuration. Every setting is optional; these are the defaults or
+# examples. Files in config.d/ next to this one apply after it, then
+# ./bmodal.toml (default_env and ui only), then --config files.
+
+# The ~/.modal.toml profile to use (default: the active one).
+#profile = "work"
+
+# The environment to start in: an [env] name below or a Modal environment.
+#default_env = "dev"
+
+# Refuse every write.
+#read_only = false
+
+[ui]
+# vault, midnight, aurora or paper
+#theme = "vault"
+# auto, truecolor, 256, 16 or none
+#color = "auto"
+# auto, unicode or ascii
+#glyphs = "auto"
+# How far back to count calls and failures at first (at most 7d).
+#window = "24h"
+# Seconds between reloads of apps and containers, and of failure counts.
+#refresh_secs = 15
+#stats_refresh_secs = 300
+# Log entries to load when opening a log, and lines to keep while following.
+#log_tail = 1000
+#log_buffer = 50000
+#log_timestamps = true
+
+# Name an environment, guard it, or reach another workspace. Without a table,
+# every Modal environment is available under its own name, and the workspace's
+# default one is protected.
+#[env.prod]
+#environment = "main"
+#protected = true          # writes need the name typed
+#read_only = false         # or refuse them
+
+#[env.lab]
+#profile = "personal"      # another ~/.modal.toml profile
+
+# Keys: `bmodal config keys` lists every scope and action.
+#[keys.global]
+#"ctrl+r" = "refresh"
+#x = ""                    # unbind a key

@@ -1,0 +1,18 @@
+[package]
+authors.workspace    = true
+categories           = ["command-line-utilities"]
+description          = "Color themes for bmodal"
+edition.workspace    = true
+keywords             = ["modal", "cli", "tui"]
+license.workspace    = true
+name                 = "bmodal_theme"
+readme.workspace     = true
+repository.workspace = true
+version.workspace    = true
+
+[dependencies]
+bmux_color = { workspace = true }
+bmux_tui   = { workspace = true }
+
+[features]
+fail-on-warnings = []

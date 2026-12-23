@@ -1,0 +1,24 @@
+[package]
+authors.workspace    = true
+categories           = ["command-line-utilities"]
+description          = "Modal's gRPC API, generated from its published api.proto"
+edition.workspace    = true
+keywords             = ["modal", "cli", "tui"]
+license.workspace    = true
+name                 = "bmodal_proto"
+readme.workspace     = true
+repository.workspace = true
+version.workspace    = true
+
+[dependencies]
+prost       = { workspace = true }
+prost-types = { workspace = true }
+tonic       = { workspace = true }
+tonic-prost = { workspace = true }
+
+[build-dependencies]
+protox            = { workspace = true }
+tonic-prost-build = { workspace = true }
+
+[features]
+fail-on-warnings = []
