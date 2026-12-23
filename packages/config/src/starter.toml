@@ -23,6 +23,8 @@
 # Seconds between reloads of apps and containers, and of failure counts.
 #refresh_secs = 15
 #stats_refresh_secs = 300
+# Failed calls to look up for a function.
+#failed_calls = 20
 # Log entries to load when opening a log, and lines to keep while following.
 #log_tail = 1000
 #log_buffer = 50000

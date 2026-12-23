@@ -482,6 +482,11 @@ impl Client {
     ///
     /// * [`ClientError`] if a request fails
     pub async fn tail(&self, scope: &LogScope, limit: u32) -> Result<Vec<LogLine>> {
+        if let Some(started) = self.started(scope).await? {
+            let mut window = Window::last(MAX_LOG_WINDOW);
+            window.since = window.since.max(started);
+            return self.logs(scope, window, limit).await;
+        }
         let mut entries = Vec::new();
         for hours in [1, 24, 24 * 7, 24 * 30] {
             let window = Window::last(Duration::from_hours(hours));
@@ -554,6 +559,25 @@ impl Client {
             let item = state.next().await?;
             Some((item, state))
         })
+    }
+
+    /// When the call or container `scope` names was asked for; nothing it
+    /// logged is older.
+    async fn started(&self, scope: &LogScope) -> Result<Option<SystemTime>> {
+        let time = if let Some(id) = &scope.container_id {
+            let request = api::TaskGetInfoRequest {
+                task_id: id.clone(),
+            };
+            let info = read!(self, task_get_info, request)?.info;
+            info.map_or(0.0, |i| i.enqueued_at)
+        } else if let (Some(function), Some(call)) = (&scope.function_id, &scope.call_id) {
+            self.call(function, call).await?.created_at
+        } else {
+            0.0
+        };
+        // A minute of slack for clocks that disagree.
+        Ok((time > 0.0)
+            .then(|| SystemTime::UNIX_EPOCH + Duration::from_secs_f64((time - 60.0).max(0.0))))
     }
 
     /// Whether what `scope` names has finished, so no more logs will come.

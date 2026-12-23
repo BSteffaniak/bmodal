@@ -423,6 +423,7 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
     for (key, value) in [
         ("ui.refresh_secs", config.ui.refresh_secs),
         ("ui.stats_refresh_secs", config.ui.stats_refresh_secs),
+        ("ui.failed_calls", config.ui.failed_calls as u64),
         ("ui.log_tail", u64::from(config.ui.log_tail)),
         ("ui.log_buffer", config.ui.log_buffer as u64),
     ] {

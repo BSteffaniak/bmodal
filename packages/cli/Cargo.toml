@@ -1,0 +1,29 @@
+[package]
+authors.workspace    = true
+categories           = ["command-line-utilities"]
+description          = "bmodal's command line"
+edition.workspace    = true
+keywords             = ["modal", "cli", "tui"]
+license.workspace    = true
+name                 = "bmodal_cli"
+readme.workspace     = true
+repository.workspace = true
+version.workspace    = true
+
+[dependencies]
+anyhow        = { workspace = true }
+bmodal_app    = { workspace = true }
+bmodal_client = { workspace = true }
+bmodal_config = { workspace = true }
+clap          = { workspace = true }
+futures-util  = { workspace = true }
+serde         = { workspace = true }
+serde_json    = { workspace = true }
+tokio         = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[features]
+fail-on-warnings = [
+    "bmodal_app/fail-on-warnings",
+    "bmodal_client/fail-on-warnings",
+    "bmodal_config/fail-on-warnings",
+]

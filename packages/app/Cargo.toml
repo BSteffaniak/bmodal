@@ -1,0 +1,35 @@
+[package]
+authors.workspace    = true
+categories           = ["command-line-utilities"]
+description          = "The bmodal full-screen terminal UI for Modal, built on bmux"
+edition.workspace    = true
+keywords             = ["modal", "cli", "tui"]
+license.workspace    = true
+name                 = "bmodal_app"
+readme.workspace     = true
+repository.workspace = true
+version.workspace    = true
+
+[dependencies]
+bmodal_client    = { workspace = true }
+bmodal_config    = { workspace = true }
+bmodal_theme     = { workspace = true }
+bmux_clipboard   = { workspace = true }
+bmux_keyboard    = { workspace = true }
+bmux_tui         = { workspace = true, features = ["terminal-io"] }
+bmux_tui_runtime = { workspace = true, features = ["terminal-io"] }
+futures-util     = { workspace = true }
+switchy_async    = { workspace = true, features = ["tokio"] }
+thiserror        = { workspace = true }
+tokio            = { workspace = true, features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio    = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[features]
+fail-on-warnings = [
+    "bmodal_client/fail-on-warnings",
+    "bmodal_config/fail-on-warnings",
+    "bmodal_theme/fail-on-warnings",
+]

@@ -1,0 +1,21 @@
+[package]
+authors.workspace    = true
+categories           = ["command-line-utilities"]
+description          = "bmodal: a terminal client for Modal"
+edition.workspace    = true
+keywords             = ["modal", "cli", "tui"]
+license.workspace    = true
+name                 = "bmodal"
+readme.workspace     = true
+repository.workspace = true
+version.workspace    = true
+
+[[bin]]
+name = "bmodal"
+path = "src/main.rs"
+
+[dependencies]
+bmodal_cli = { workspace = true }
+
+[features]
+fail-on-warnings = ["bmodal_cli/fail-on-warnings"]

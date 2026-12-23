@@ -53,6 +53,8 @@ pub struct UiConfig {
     /// Seconds between reloads of failure counts (one request per
     /// app, at most five a second).
     pub stats_refresh_secs: u64,
+    /// Failed calls to look up for a function.
+    pub failed_calls: usize,
     /// Log entries to load when opening a log.
     pub log_tail: u32,
     /// Log lines to keep while following.
@@ -70,6 +72,7 @@ impl Default for UiConfig {
             window: "24h".to_owned(),
             refresh_secs: 15,
             stats_refresh_secs: 300,
+            failed_calls: 20,
             log_tail: 1000,
             log_buffer: 50_000,
             log_timestamps: true,
