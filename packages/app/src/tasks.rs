@@ -7,13 +7,15 @@
 use std::future::Future;
 use std::time::Duration;
 
+use bmodal_assistant_models::{AssistantEvent, Place};
 use bmodal_client::feeds::{Attention, Feed};
 use bmodal_client::logs::LogScope;
 use bmodal_client::{Client, ClientError, Window};
-use bmodal_config::LoadOptions;
+use bmodal_config::{AssistantConfig, LoadOptions};
 use bmux_tui_runtime::{Command, CommandKey, Subscription, SubscriptionKey};
 use futures_util::StreamExt as _;
 
+use crate::assistant::{self, Answer, Backend, Request};
 use crate::msg::Msg;
 use crate::state::Write;
 
@@ -173,7 +175,7 @@ pub fn log(client: Client, id: u64, scope: LogScope, tail: u32) -> Subscription<
 
 /// Do a confirmed write. Never replaced or canceled: once asked for, its
 /// outcome matters.
-pub fn write(client: Client, write: Write) -> Command<Msg> {
+pub fn write(client: Client, write: Write, answer: Option<Answer>) -> Command<Msg> {
     Command::concurrent(async move {
         let result = match &write {
             Write::StopApp { app_id, name } => client
@@ -193,7 +195,47 @@ pub fn write(client: Client, write: Write) -> Command<Msg> {
                 .await
                 .map(|()| format!("rolled {name} back to v{version}")),
         };
-        Some(Msg::Written(text(result)))
+        let result = text(result);
+        if let Some(answer) = answer {
+            answer.send(result.clone().map(Into::into));
+        }
+        Some(Msg::Written(result))
+    })
+}
+
+/// The assistant subscription's key.
+pub const ASSISTANT: &str = "assistant";
+
+/// Connect the assistant, then pass on what it reports.
+pub fn assistant(place: Place, config: AssistantConfig) -> Subscription<Msg> {
+    Subscription::new(SubscriptionKey::new(ASSISTANT), move |tx| async move {
+        let mut events = match assistant::attach(place, &config).await {
+            Ok((backend, events)) => {
+                if tx.send(Msg::AssistantAttached(Ok(backend))).await.is_err() {
+                    return;
+                }
+                events
+            }
+            Err(e) => {
+                let _ = tx.send(Msg::AssistantAttached(Err(e))).await;
+                return;
+            }
+        };
+        while let Some(event) = events.recv().await {
+            if tx.send(Msg::Assistant(event)).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+/// Ask something of the assistant. What comes of it is reported as an event.
+pub fn ask(backend: Backend, request: Request) -> Command<Msg> {
+    Command::concurrent(async move {
+        let result = assistant::ask(backend, request).await;
+        result
+            .err()
+            .map(|e| Msg::Assistant(AssistantEvent::Error(e)))
     })
 }
 

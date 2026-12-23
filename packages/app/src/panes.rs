@@ -51,11 +51,13 @@ pub enum PaneId {
     Traceback,
     /// The open log.
     Log,
+    /// The assistant.
+    Assistant,
 }
 
 impl PaneId {
     /// Every pane.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Apps,
         Self::Functions,
         Self::Deployments,
@@ -64,6 +66,7 @@ impl PaneId {
         Self::Containers,
         Self::Traceback,
         Self::Log,
+        Self::Assistant,
     ];
 
     /// Its index in per-pane state.
@@ -82,6 +85,7 @@ impl PaneId {
             Self::Containers => "Containers",
             Self::Traceback => "Traceback",
             Self::Log => "Log",
+            Self::Assistant => "Assistant",
         }
     }
 
@@ -97,7 +101,7 @@ impl PaneId {
             .min_height(4);
         match self {
             // Closing these closes what they show.
-            Self::Traceback | Self::Log => spec.on_close(CloseBehavior::Request),
+            Self::Traceback | Self::Log | Self::Assistant => spec.on_close(CloseBehavior::Request),
             _ => spec,
         }
     }
@@ -123,10 +127,11 @@ impl Tab {
     }
 }
 
-/// The lists side by side, with what is opened from them below.
+/// The lists side by side, with what is opened from them below, and the
+/// assistant beside it all.
 fn default_root() -> Member<PaneId> {
     let half = |pane| panel(pane).size(Size::weight(1));
-    column([
+    let work = column([
         row([
             half(PaneId::Apps),
             column([half(PaneId::Functions), half(PaneId::Deployments)]).size(Size::weight(1)),
@@ -137,7 +142,8 @@ fn default_root() -> Member<PaneId> {
         .size(Size::weight(2))
         .keep_one_expanded(),
         row([half(PaneId::Traceback), half(PaneId::Log)]).size(Size::weight(3)),
-    ])
+    ]);
+    row([work.size(Size::weight(2)), half(PaneId::Assistant)])
 }
 
 fn new_layout() -> PanelLayout<PaneId> {
@@ -231,6 +237,11 @@ impl Panes {
             .is_some_and(|shape| !shape.minimized())
     }
 
+    /// Whether there is room for one pane only.
+    pub const fn one_at_a_time(&self) -> bool {
+        self.body.width < ALONE_BELOW.0 || self.body.height < ALONE_BELOW.1
+    }
+
     /// Whether `pane` is maximized.
     fn is_maximized(&self, pane: PaneId) -> bool {
         self.layout
@@ -271,6 +282,9 @@ impl App {
         }
         if self.log.is_some() {
             panes.push(PaneId::Log);
+        }
+        if self.assistant.open {
+            panes.push(PaneId::Assistant);
         }
         panes
     }
@@ -478,6 +492,26 @@ mod tests {
         assert!(back.layout.borrow().is_closed(&PaneId::Deployments));
         // Nothing else is left behind.
         assert_eq!(file.parent().unwrap().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_layout_saved_before_there_was_an_assistant_makes_room_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.toml");
+        let mut old = PanelLayout::new(row([panel(PaneId::Log), panel(PaneId::Apps)]));
+        old.arrange_in(Rect::new(0, 0, 100, 40));
+        let state = StateFile {
+            layout: Some(old.snapshot()),
+        };
+        std::fs::write(&file, toml::to_string(&state).unwrap()).unwrap();
+        let mut panes = Panes::load(file);
+        let layout = panes.layout.get_mut();
+        layout.retain_present(&[PaneId::Apps, PaneId::Log, PaneId::Assistant]);
+        layout.arrange_in(Rect::new(0, 0, 200, 40));
+        let arrangement = layout.arrangement().unwrap();
+        let x = |pane| arrangement.panel(&pane).unwrap().rect.x;
+        assert!(x(PaneId::Log) < x(PaneId::Apps));
+        assert!(arrangement.panel(&PaneId::Assistant).is_some());
     }
 
     #[test]

@@ -69,3 +69,5 @@ jobs:
           restore-keys: test-${{ runner.os }}-
       - name: cargo nextest
         run: nix develop -c cargo nextest run --workspace --no-fail-fast
+      - name: cargo nextest, without the assistant
+        run: nix develop -c cargo nextest run --workspace --no-fail-fast --no-default-features

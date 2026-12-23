@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub use bmodal_assistant_models::Write;
 use bmodal_client::feeds::Attention;
 use bmodal_client::format::{Offset, parse_span};
 use bmodal_client::logs::LogScope;
@@ -16,6 +17,7 @@ use bmux_keyboard::KeyStroke;
 use bmux_tui::geometry::Rect;
 
 use crate::TuiError;
+use crate::assistant::{Answer, Panel};
 use crate::field::TextField;
 use crate::keymap::{Action, Keymap, Scope};
 use crate::logs_view::LogView;
@@ -188,69 +190,6 @@ pub struct Sweep {
     pub progress: (usize, usize),
 }
 
-/// A write, waiting for a yes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Write {
-    /// Stop an app.
-    StopApp {
-        /// Which.
-        app_id: String,
-        /// Its name.
-        name: String,
-    },
-    /// Stop a container.
-    StopContainer {
-        /// Which.
-        id: String,
-        /// Its app's name.
-        app: String,
-    },
-    /// Redeploy an earlier version.
-    RollBack {
-        /// Of which app.
-        app_id: String,
-        /// Its name.
-        name: String,
-        /// To which version.
-        version: u32,
-    },
-}
-
-impl Write {
-    /// The question to ask.
-    pub fn question(&self) -> String {
-        match self {
-            Self::StopApp { name, .. } => format!("Stop app {name}?"),
-            Self::StopContainer { app, .. } => format!("Stop this container of {app}?"),
-            Self::RollBack { name, version, .. } => format!("Roll {name} back to v{version}?"),
-        }
-    }
-
-    /// What it means.
-    pub const fn consequence(&self) -> &'static str {
-        match self {
-            Self::StopApp { .. } => {
-                "Its containers are terminated and its deployment is gone for good. \
-                 It has to be deployed again to come back."
-            }
-            Self::StopContainer { .. } => {
-                "Inputs it is running are reassigned to another container."
-            }
-            Self::RollBack { .. } => {
-                "Modal deploys that version again, as a new deployment. New calls use it."
-            }
-        }
-    }
-
-    /// The id it is about.
-    pub fn id(&self) -> &str {
-        match self {
-            Self::StopApp { app_id, .. } | Self::RollBack { app_id, .. } => app_id,
-            Self::StopContainer { id, .. } => id,
-        }
-    }
-}
-
 /// Something on top of everything else.
 #[derive(Debug)]
 pub enum Modal {
@@ -260,14 +199,21 @@ pub enum Modal {
     Envs(Cursor),
     /// Show or hide panes.
     Layout(Cursor),
+    /// Pick the assistant's model.
+    Models(Cursor),
+    /// Open or delete an earlier conversation.
+    Chats(Cursor),
     /// Confirm a write.
     Confirm {
         /// What.
         write: Write,
-        /// The name to type first, in a protected environment.
+        /// The name to type first, in a protected environment or when the
+        /// assistant asked.
         expected: Option<String>,
         /// What has been typed.
         typed: TextField,
+        /// Whom to tell how it went, if the assistant asked.
+        answer: Option<Answer>,
     },
 }
 
@@ -361,6 +307,8 @@ pub struct App {
     pub came_from: Option<PaneId>,
     /// The open log.
     pub log: Option<LogView>,
+    /// The assistant.
+    pub assistant: Panel,
     /// What is on top.
     pub modal: Option<Modal>,
     /// Whether the filter box has the keyboard.
@@ -431,6 +379,7 @@ impl App {
             traceback: None,
             came_from: None,
             log: None,
+            assistant: Panel::default(),
             modal: None,
             filtering: false,
             toast: None,
@@ -586,7 +535,7 @@ impl App {
             PaneId::Functions => self.functions().len(),
             PaneId::Deployments => self.deployments().len(),
             PaneId::Calls => self.failures().len(),
-            PaneId::Traceback | PaneId::Log => usize::MAX,
+            PaneId::Traceback | PaneId::Log | PaneId::Assistant => usize::MAX,
             PaneId::Apps | PaneId::Failures | PaneId::Containers => self.row_ids().len(),
         }
     }
@@ -653,6 +602,7 @@ impl App {
                 expected: Some(_), ..
             }) => return &[Scope::Input],
             Some(Modal::Confirm { .. }) => return &[Scope::Confirm],
+            Some(Modal::Chats(_)) => return &[Scope::Chats, Scope::Navigation, Scope::Global],
             Some(_) => return &[Scope::Navigation, Scope::Global],
             None => {}
         }
@@ -668,6 +618,7 @@ impl App {
             }
             PaneId::Containers => &[Scope::Containers, Scope::Navigation, Scope::Global],
             PaneId::Log => &[Scope::Logs, Scope::Navigation, Scope::Global],
+            PaneId::Assistant => &[Scope::Assistant, Scope::Input, Scope::Global],
         }
     }
 
@@ -715,6 +666,7 @@ impl App {
                 .log
                 .as_ref()
                 .map(|l| (l.title.clone(), l.scope.clone())),
+            PaneId::Assistant => None,
         }
     }
 }

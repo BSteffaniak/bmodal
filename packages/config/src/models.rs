@@ -101,6 +101,116 @@ pub struct EnvConfig {
     pub read_only: bool,
 }
 
+/// Which Bcode the assistant uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BcodeRuntime {
+    /// The installed one `bcode` names, or else the one built in.
+    #[default]
+    Auto,
+    /// An installed one.
+    Installed,
+    /// The one built in.
+    Embedded,
+}
+
+/// `[assistant.tools]`: groups of Bcode's own tools the assistant may use
+/// beside bmodal's. Bcode's permission rules still apply to every call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)] // independent switches, one key each
+pub struct AssistantTools {
+    /// Read and search files, starting in the current directory.
+    pub file_reads: bool,
+    /// Write and edit files.
+    pub file_writes: bool,
+    /// Run shell commands. `modal` there would go around bmodal's questions.
+    pub shell: bool,
+    /// Fetch and search the web.
+    pub web: bool,
+    /// More Bcode tools, by name.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<String>,
+}
+
+impl Default for AssistantTools {
+    fn default() -> Self {
+        Self {
+            file_reads: true,
+            file_writes: false,
+            shell: false,
+            web: true,
+            extra: Vec::new(),
+        }
+    }
+}
+
+impl AssistantTools {
+    /// The names of the tools chosen, as Bcode knows them.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        let groups: [(bool, &[&str]); 4] = [
+            (
+                self.file_reads,
+                &[
+                    "filesystem.read",
+                    "filesystem.list",
+                    "filesystem.find",
+                    "filesystem.grep",
+                    "filesystem.stat",
+                    "filesystem.exists",
+                ],
+            ),
+            (
+                self.file_writes,
+                &[
+                    "filesystem.write",
+                    "filesystem.edit",
+                    "filesystem.multi_edit",
+                ],
+            ),
+            (self.shell, &["shell.run"]),
+            (
+                self.web,
+                &["web.fetch", "web.search", "web.inspect", "web.status"],
+            ),
+        ];
+        groups
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .flat_map(|(_, names)| names.iter().map(|n| (*n).to_owned()))
+            .chain(self.extra.iter().cloned())
+            .collect()
+    }
+}
+
+/// `[assistant]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AssistantConfig {
+    /// Do without it.
+    pub disabled: bool,
+    /// Which Bcode to use.
+    pub runtime: BcodeRuntime,
+    /// An installed Bcode (`~` works).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bcode: Option<String>,
+    /// The model at first, as `provider/model` (default: Bcode's).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// How hard it thinks, for models that offer a choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// What it should know about your apps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// A file with more of that (`~` works).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions_file: Option<String>,
+    /// Which of Bcode's own tools it may use.
+    pub tools: AssistantTools,
+}
+
 /// bmodal's settings.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -115,6 +225,8 @@ pub struct Config {
     pub read_only: bool,
     /// Appearance and behavior of the TUI.
     pub ui: UiConfig,
+    /// The assistant.
+    pub assistant: AssistantConfig,
     /// Named environments.
     pub env: BTreeMap<String, EnvConfig>,
     /// Key bindings: `[keys.<scope>] key = "action"`.

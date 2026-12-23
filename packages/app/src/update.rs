@@ -5,7 +5,7 @@ use std::time::Duration;
 use bmodal_client::Client;
 use bmodal_client::app_url;
 use bmodal_client::feeds::{Attention, FailuresEvent};
-use bmodal_client::logs::LogSource;
+use bmodal_client::logs::{LogScope, LogSource};
 use bmodal_client::models::FunctionStats;
 use bmodal_client::sort_worst_first;
 use bmodal_config::{Loaded, Profile, Target};
@@ -17,8 +17,9 @@ use bmux_tui_components::panel_group::PanelGroupAxis;
 use bmux_tui_components::panel_layout::{Direction, PanelCommand};
 use bmux_tui_runtime::{SubscriptionKey, Update};
 
+use crate::assistant::{Answer, Status};
 use crate::field::{FieldOutcome, TextField};
-use crate::keymap::{Action, Keymap, Match};
+use crate::keymap::{Action, Keymap, Match, Scope};
 use crate::logs_view::LogView;
 use crate::msg::Msg;
 use crate::panes::{PaneId, RESIZE};
@@ -35,6 +36,16 @@ const SIDEWAYS: usize = 16;
 /// The directions panes are resized in.
 const ACROSS: Option<PanelGroupAxis> = Some(PanelGroupAxis::Horizontal);
 const DOWN: Option<PanelGroupAxis> = Some(PanelGroupAxis::Vertical);
+
+/// The character a key types, if it types one.
+const fn typed(stroke: KeyStroke) -> Option<char> {
+    let plain = !(stroke.modifiers.ctrl || stroke.modifiers.alt || stroke.modifiers.super_key);
+    match stroke.typed().key {
+        KeyCode::Char(c) if plain => Some(c),
+        KeyCode::Space if plain => Some(' '),
+        _ => None,
+    }
+}
 
 impl App {
     /// Handle terminal input.
@@ -55,6 +66,12 @@ impl App {
 
     fn on_key(&mut self, stroke: KeyStroke) -> Update<Msg> {
         let waiting = !self.pending.is_empty();
+        let typed = typed(stroke);
+        // The assistant's text box is always there to be typed in.
+        if let Some(c) = typed.filter(|_| !waiting && self.is_asking()) {
+            self.assistant.field.type_char(c);
+            return Update::redraw();
+        }
         self.pending.push(stroke);
         match self.keymap.find(&self.pending, self.scopes()) {
             Match::Action(action) => {
@@ -74,14 +91,8 @@ impl App {
             };
         }
         // Text boxes take whatever no action claims.
-        let typed = match stroke.typed().key {
-            KeyCode::Char(c) => Some(c),
-            KeyCode::Space => Some(' '),
-            _ => None,
-        };
-        let plain = !(stroke.modifiers.ctrl || stroke.modifiers.alt || stroke.modifiers.super_key);
         match (typed, self.field()) {
-            (Some(c), Some(field)) if plain => {
+            (Some(c), Some(field)) => {
                 field.type_char(c);
                 self.field_changed()
             }
@@ -109,6 +120,9 @@ impl App {
                 _ => None,
             };
         }
+        if matches!(self.pane, PaneId::Assistant) {
+            return Some(&mut self.assistant.field);
+        }
         if !self.filtering {
             return None;
         }
@@ -118,8 +132,13 @@ impl App {
         }
     }
 
+    /// Whether the assistant's text box has the keyboard.
+    pub const fn is_asking(&self) -> bool {
+        matches!(self.pane, PaneId::Assistant) && self.modal.is_none()
+    }
+
     fn field_changed(&mut self) -> Update<Msg> {
-        if self.modal.is_some() {
+        if self.modal.is_some() || self.is_asking() {
             return Update::redraw();
         }
         match (self.pane, &mut self.log) {
@@ -184,7 +203,13 @@ impl App {
             }
             _ if confirming => Update::none(),
             Some(Hit::Menu(row)) => {
-                if let Some(Modal::Envs(cursor) | Modal::Layout(cursor)) = &mut self.modal {
+                if let Some(
+                    Modal::Envs(cursor)
+                    | Modal::Layout(cursor)
+                    | Modal::Models(cursor)
+                    | Modal::Chats(cursor),
+                ) = &mut self.modal
+                {
                     cursor.selected = row;
                     return self.run(Action::Open);
                 }
@@ -248,6 +273,8 @@ impl App {
             Action::Refresh => self.refresh(),
             Action::Copy => self.copy(),
             Action::Browse => self.browse(),
+            Action::Assistant => self.toggle_assistant(),
+            Action::DeleteChat => self.delete_chat(),
             Action::Theme => {
                 self.theme = self.theme.next();
                 let text = format!("theme {} (keep it with [ui] theme)", self.theme.name);
@@ -300,6 +327,7 @@ impl App {
             | Action::PreviousError
             | Action::ScrollLeft
             | Action::ScrollRight => self.run_in_log(action),
+            action if action.scope() == Scope::Assistant => self.run_in_assistant(action),
             _ => self.run_in_field(action),
         }
     }
@@ -316,6 +344,9 @@ impl App {
                 }
                 if let Some(field) = self.field() {
                     field.clear();
+                }
+                if self.is_asking() {
+                    return Update::redraw();
                 }
                 self.filtering = false;
                 self.field_changed()
@@ -363,7 +394,16 @@ impl App {
     /// Rows in a page of whatever has the keyboard.
     fn page(&self) -> isize {
         let height = match (&self.modal, &self.log) {
-            (Some(Modal::Help(c) | Modal::Envs(c) | Modal::Layout(c)), _) => c.height,
+            (
+                Some(
+                    Modal::Help(c)
+                    | Modal::Envs(c)
+                    | Modal::Layout(c)
+                    | Modal::Models(c)
+                    | Modal::Chats(c),
+                ),
+                _,
+            ) => c.height,
             (_, Some(log)) if self.pane == PaneId::Log => log.height,
             _ => self.cursor(self.pane).height,
         };
@@ -372,10 +412,15 @@ impl App {
 
     fn move_by(&mut self, rows: isize) -> Update<Msg> {
         let (envs, layout) = (self.env_choices().len(), self.layout_rows().len());
+        let models = self.assistant.models.len() + 1;
+        let chats = self.assistant.chats.as_ref().map_or(0, Vec::len);
+        self.assistant.deleting = None;
         match &mut self.modal {
             Some(Modal::Help(cursor)) => cursor.move_by(rows, usize::MAX),
             Some(Modal::Envs(cursor)) => cursor.move_by(rows, envs),
             Some(Modal::Layout(cursor)) => cursor.move_by(rows, layout),
+            Some(Modal::Models(cursor)) => cursor.move_by(rows, models),
+            Some(Modal::Chats(cursor)) => cursor.move_by(rows, chats),
             Some(Modal::Confirm { .. }) => return Update::none(),
             None => return self.move_in(self.pane, rows),
         }
@@ -389,6 +434,9 @@ impl App {
                 log.move_by(rows);
             }
             return Update::redraw();
+        }
+        if pane == PaneId::Assistant {
+            return self.scroll_assistant(rows);
         }
         let len = self.rows(pane);
         self.cursor_mut(pane).move_by(rows, len);
@@ -409,6 +457,7 @@ impl App {
         }
         match self.pane {
             PaneId::Log | PaneId::Traceback => self.close(self.pane),
+            PaneId::Assistant => self.run_in_assistant(Action::AssistantLeave),
             pane if pane == self.tab.main() => {
                 self.screen_mut().filter.clear();
                 self.settle()
@@ -420,7 +469,7 @@ impl App {
         }
     }
 
-    /// Close the log or the traceback, going back to where it came from.
+    /// Close the log, the traceback or the assistant, going back to where it came from.
     pub fn close(&mut self, pane: PaneId) -> Update<Msg> {
         let mut update = Update::redraw();
         match pane {
@@ -429,13 +478,16 @@ impl App {
                 update = update.cancel_subscription(SubscriptionKey::new(tasks::LOG));
             }
             PaneId::Traceback => self.traceback = None,
+            // It goes on answering, and is as it was when opened again.
+            PaneId::Assistant => self.assistant.open = false,
             _ => return Update::none(),
         }
         if self.pane == pane {
             let present = self.present();
             let from = match pane {
                 PaneId::Log => self.came_from.filter(|p| present.contains(p)),
-                _ => Some(PaneId::Calls),
+                PaneId::Traceback => Some(PaneId::Calls),
+                _ => None,
             };
             self.go_to(from.unwrap_or_else(|| self.tab.main()));
         }
@@ -460,6 +512,14 @@ impl App {
                 let row = self.layout_rows().into_iter().nth(cursor.selected);
                 return row.map_or_else(Update::redraw, |row| self.run_layout_row(row));
             }
+            Some(Modal::Models(cursor)) => {
+                self.modal = None;
+                return self.choose_model(cursor.selected);
+            }
+            Some(Modal::Chats(cursor)) => {
+                self.modal = None;
+                return self.choose_chat(cursor.selected);
+            }
             Some(_) => return Update::none(),
             None => {}
         }
@@ -480,7 +540,9 @@ impl App {
                 }
                 Update::redraw()
             }
-            PaneId::Deployments | PaneId::Traceback | PaneId::Log => Update::none(),
+            PaneId::Deployments | PaneId::Traceback | PaneId::Log | PaneId::Assistant => {
+                Update::none()
+            }
         }
     }
 
@@ -489,6 +551,11 @@ impl App {
         let Some((title, scope)) = self.selected_log() else {
             return Update::none();
         };
+        self.show_log(title, scope)
+    }
+
+    /// Open a log.
+    pub fn show_log(&mut self, title: String, scope: LogScope) -> Update<Msg> {
         let id = self.new_id();
         let ui = &self.config.ui;
         let log = LogView::new(id, title, scope.clone(), ui.log_timestamps, ui.log_buffer);
@@ -516,6 +583,7 @@ impl App {
             PaneId::Apps | PaneId::Failures | PaneId::Containers => {
                 self.row_ids().into_iter().nth(row)
             }
+            PaneId::Assistant => None,
         };
         match text.map(|text| (outside::copy(&text), text)) {
             None => Update::none(),
@@ -576,19 +644,22 @@ impl App {
                 }
             }
         };
-        write.map_or_else(Update::none, |write| self.ask(write))
+        write.map_or_else(Update::none, |write| self.ask(write, None))
     }
 
-    /// Ask before a write. The only way to one.
-    fn ask(&mut self, write: Write) -> Update<Msg> {
+    /// Ask before a write, and tell the assistant how it went if it asked.
+    /// The only way to a write.
+    pub fn ask(&mut self, write: Write, answer: Option<Answer>) -> Update<Msg> {
         if self.target.read_only {
             return self.say("read-only: nothing was changed", Tone::Warning);
         }
-        let expected = self.is_protected().then(|| self.env_name().to_owned());
+        let named = self.is_protected() || answer.is_some();
+        let expected = named.then(|| self.env_name().to_owned());
         self.modal = Some(Modal::Confirm {
             write,
             expected,
             typed: TextField::default(),
+            answer,
         });
         Update::redraw()
     }
@@ -599,7 +670,12 @@ impl App {
                 write,
                 expected,
                 typed,
+                answer,
             }) => {
+                if answer.as_ref().is_some_and(Answer::is_forgotten) {
+                    let text = "the assistant stopped waiting: nothing was changed";
+                    return self.say(text, Tone::Warning);
+                }
                 // The configuration may have changed since it was asked.
                 if self.target.read_only {
                     return self.say("read-only: nothing was changed", Tone::Warning);
@@ -610,10 +686,11 @@ impl App {
                         write,
                         expected,
                         typed,
+                        answer,
                     });
                     return self.say(format!("type {name} to confirm"), Tone::Warning);
                 }
-                Update::redraw().with_command(tasks::write(self.client.clone(), write))
+                Update::redraw().with_command(tasks::write(self.client.clone(), write, answer))
             }
             modal => {
                 self.modal = modal;
@@ -623,7 +700,7 @@ impl App {
     }
 
     /// Go to a screen's list. The log stays open beside it.
-    fn show(&mut self, tab: Tab) -> Update<Msg> {
+    pub fn show(&mut self, tab: Tab) -> Update<Msg> {
         self.modal = None;
         self.tab = tab;
         self.go_to(tab.main());
@@ -632,6 +709,7 @@ impl App {
 
     fn set_window(&mut self, window: String) -> Update<Msg> {
         self.window = window;
+        self.assistant_follows();
         self.detail = None;
         self.calls = None;
         self.forget_failures();
@@ -665,6 +743,9 @@ impl App {
         }
         self.target = target;
         self.epoch += 1;
+        // A question about the environment left behind is void.
+        self.modal = None;
+        self.assistant_follows();
         self.apps = Load::default();
         self.containers = Load::default();
         self.detail = None;
@@ -673,7 +754,9 @@ impl App {
         self.forget_failures();
         self.traceback = None;
         self.log = None;
-        self.pane = self.tab.main();
+        if self.pane != PaneId::Assistant {
+            self.pane = self.tab.main();
+        }
         self.cursors = Default::default();
         for screen in &mut self.screens {
             screen.selected = None;
@@ -932,6 +1015,8 @@ impl App {
                 }
                 Update::redraw()
             }
+            Msg::AssistantAttached(result) => self.on_assistant_attached(result),
+            Msg::Assistant(event) => self.on_assistant(event),
             Msg::Written(result) => {
                 let said = match result {
                     Ok(done) => self.say(done, Tone::Success),
@@ -954,6 +1039,7 @@ impl App {
             // The default is first.
             let default = self.environments.data.iter().flatten().next();
             self.target.environment = default.map(|e| e.name.clone());
+            self.assistant_follows();
             if self.target.environment.is_some() {
                 return self.load_missing();
             }
@@ -1015,6 +1101,8 @@ impl App {
             || self.environments.loading
             || self.apps.loading
             || self.containers.loading
+            || (self.assistant.open
+                && (self.assistant.status == Status::Connecting || self.assistant.is_busy()))
             || self.log.as_ref().is_some_and(|l| l.loading)
             || self.calls.as_ref().is_some_and(|(_, c)| c.loading)
             || self
@@ -1041,6 +1129,7 @@ impl App {
         }
         self.output = crate::output::Output::detect(&config.ui);
         let window = (config.ui.window != self.config.ui.window).then(|| config.ui.window.clone());
+        let assistant = config.assistant != self.config.assistant;
         self.config = config;
 
         let mut target = self
@@ -1061,6 +1150,10 @@ impl App {
         if let Some(window) = window {
             update = update.merge(self.set_window(window));
         }
+        if assistant {
+            update = update.merge(self.restart_assistant());
+        }
+        self.assistant_follows();
         self.pay_attention();
         update
     }

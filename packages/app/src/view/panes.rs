@@ -45,6 +45,7 @@ fn paint(app: &mut App, cx: &mut PaintCx<'_, '_>, pane: PaneId, area: Rect) {
         PaneId::Calls => super::calls(app, cx, area),
         PaneId::Traceback => super::traceback(app, cx, area),
         PaneId::Log => super::log(app, cx, area),
+        PaneId::Assistant => super::assistant::render(app, cx, area),
     }
 }
 
@@ -72,6 +73,10 @@ fn title(app: &App, pane: PaneId) -> Line {
             format!("{app} › {function}")
         }),
         PaneId::Log => app.log.as_ref().map(|l| l.title.clone()),
+        PaneId::Assistant => {
+            let transcript = app.assistant.transcript.as_ref();
+            transcript.and_then(|t| t.title.clone())
+        }
     };
     let mut spans = vec![Span::styled(
         format!(" {} ", pane.name()),

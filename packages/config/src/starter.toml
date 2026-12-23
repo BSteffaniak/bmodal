@@ -32,6 +32,29 @@
 #log_buffer = 50000
 #log_timestamps = true
 
+# The assistant (ctrl+k). It reads Modal through bmodal and asks before every
+# change; what you ask about goes to the model you choose.
+[assistant]
+#disabled = false
+# auto (the bcode below, or else the one built in), installed or embedded
+#runtime = "auto"
+#bcode = "~/.local/bin/bcode"
+# The model at first (default: Bcode's), and how hard it thinks.
+#model = "provider/model"
+#effort = "high"
+# What it should know about your apps, here or in a file.
+#instructions = "orders-worker is safe to restart."
+#instructions_file = "~/notes/modal.md"
+
+# Bcode's own tools it may use too. With a shell it could run `modal` without
+# bmodal asking.
+[assistant.tools]
+#file_reads = true
+#file_writes = false
+#shell = false
+#web = true
+#extra = []
+
 # Name an environment, guard it, or reach another workspace. Without a table,
 # every Modal environment is available under its own name, and the workspace's
 # default one is protected.

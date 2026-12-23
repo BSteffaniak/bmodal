@@ -11,27 +11,44 @@ repository.workspace = true
 version.workspace    = true
 
 [dependencies]
-bmodal_client       = { workspace = true }
-bmodal_config       = { workspace = true }
-bmodal_theme        = { workspace = true }
-bmux_clipboard      = { workspace = true }
-bmux_keyboard       = { workspace = true }
-bmux_tui            = { workspace = true, features = ["terminal-io"] }
-bmux_tui_components = { workspace = true, features = ["panel-layout"] }
-bmux_tui_runtime    = { workspace = true, features = ["terminal-io"] }
-futures-util        = { workspace = true }
-serde               = { workspace = true }
-switchy_async       = { workspace = true, features = ["tokio"] }
-thiserror           = { workspace = true }
-tokio               = { workspace = true, features = ["rt", "sync", "time"] }
-toml                = { workspace = true }
+bmodal_assistant        = { workspace = true, optional = true }
+bmodal_assistant_models = { workspace = true }
+bmodal_client           = { workspace = true }
+bmodal_config           = { workspace = true }
+bmodal_theme            = { workspace = true }
+bmux_clipboard          = { workspace = true }
+bmux_keyboard           = { workspace = true }
+bmux_markdown           = { workspace = true, optional = true }
+bmux_syntax_render      = { workspace = true, optional = true }
+bmux_tui                = { workspace = true, features = ["terminal-io"] }
+bmux_tui_components     = { workspace = true, features = ["panel-layout"] }
+bmux_tui_runtime        = { workspace = true, features = ["terminal-io"] }
+futures-util            = { workspace = true }
+serde                   = { workspace = true }
+serde_json              = { workspace = true }
+switchy_async           = { workspace = true, features = ["tokio"] }
+thiserror               = { workspace = true }
+tokio                   = { workspace = true, features = ["rt", "sync", "time"] }
+toml                    = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio    = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [features]
+# The assistant, with an installed Bcode.
+assistant = [
+    "dep:bmodal_assistant",
+    # Its answers are Markdown.
+    "dep:bmux_markdown",
+    "dep:bmux_syntax_render",
+]
+# The assistant, with Bcode built in.
+embedded-bcode = ["assistant", "bmodal_assistant/embedded-bcode"]
+
 fail-on-warnings = [
+    "bmodal_assistant?/fail-on-warnings",
+    "bmodal_assistant_models/fail-on-warnings",
     "bmodal_client/fail-on-warnings",
     "bmodal_config/fail-on-warnings",
     "bmodal_theme/fail-on-warnings",

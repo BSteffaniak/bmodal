@@ -18,4 +18,11 @@ path = "src/main.rs"
 bmodal_cli = { workspace = true }
 
 [features]
+default = ["embedded-bcode"]
+
+# The assistant, with an installed Bcode.
+assistant = ["bmodal_cli/assistant"]
+# The assistant, with Bcode built in.
+embedded-bcode = ["assistant", "bmodal_cli/embedded-bcode"]
+
 fail-on-warnings = ["bmodal_cli/fail-on-warnings"]

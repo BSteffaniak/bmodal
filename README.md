@@ -3,8 +3,8 @@
 [![CI](https://github.com/BSteffaniak/bmodal/actions/workflows/ci.yml/badge.svg)](https://github.com/BSteffaniak/bmodal/actions/workflows/ci.yml)
 
 A terminal client for [Modal](https://modal.com): a full-screen interface and
-scriptable commands for apps, failures, containers and logs, built on the bmux
-TUI stack.
+scriptable commands for apps, failures, containers and logs, with an assistant
+that can look into them, built on the bmux TUI stack.
 
 ```
 bmodal                        # the TUI
@@ -27,6 +27,11 @@ nix run github:BSteffaniak/bmodal                  # try it without installing
 nix profile install github:BSteffaniak/bmodal      # install with Nix
 cargo install --path packages/bmodal               # from a checkout (inside `nix develop`)
 ```
+
+The assistant, with [Bcode](https://github.com/BSteffaniak/bcode) built in,
+makes up most of the binary. Leave it out with `--no-default-features`
+(`nix profile install github:BSteffaniak/bmodal#small`), or keep the assistant
+but use an installed Bcode with `--no-default-features --features assistant`.
 
 ## The TUI
 
@@ -56,6 +61,16 @@ mouse works too.
 
 Stopping an app or container (`X`) and rolling back a deployment (`R`) always
 ask first. In a protected environment you type its name; read-only refuses.
+
+**The assistant** (`ctrl+k`) knows what is on your screen and can read the
+rest: apps, functions, deployments, containers, failed calls with their
+tracebacks, and logs. Ask why something fails, or what changed since it last
+worked. It can put what it found on your screen, and stop an app or container
+or roll back a deployment, but only by asking you: you type the environment's
+name each time, protected or not, and read-only refuses. bmodal never gives it
+your Modal token. What it reads goes to the model you choose (`ctrl+t`). `ctrl+n`
+starts over, `ctrl+o` opens an earlier conversation, `esc` stops it or goes
+back to the lists.
 
 Two limits are Modal's:
 
@@ -97,6 +112,16 @@ read_only = true
 theme = "aurora"            # vault, midnight, aurora, paper
 window = "24h"
 refresh_secs = 15
+
+[assistant]
+model = "provider/model"    # default: Bcode's
+instructions = "orders-worker is safe to restart."
+# disabled = true
+# runtime = "installed"     # rather than the Bcode built in
+
+[assistant.tools]           # Bcode's own tools it may use too
+file_reads = true           # the source code in the current directory
+shell = false               # it could run `modal` without bmodal asking
 
 [keys.global]
 "ctrl+r" = "refresh"        # replaces the default key

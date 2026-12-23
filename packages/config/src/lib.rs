@@ -29,7 +29,10 @@ use bmux_config_composition::{
 use toml::Table;
 
 pub use credentials::{Credentials, Profile};
-pub use models::{ColorMode, Config, EnvConfig, GlyphMode, Target, UiConfig};
+pub use models::{
+    AssistantConfig, AssistantTools, BcodeRuntime, ColorMode, Config, EnvConfig, GlyphMode, Target,
+    UiConfig,
+};
 
 /// The user config file's environment override.
 pub const CONFIG_ENV: &str = "BMODAL_CONFIG";
@@ -155,6 +158,14 @@ pub fn state_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| dirs::home_dir().map(|home| home.join(".local").join("state")))
         .map(|dir| dir.join("bmodal").join("state.toml"))
+}
+
+/// `path` with a leading `~/` replaced by the home directory.
+#[must_use]
+pub fn expand_home(path: &str) -> PathBuf {
+    path.strip_prefix("~/")
+        .and_then(|rest| dirs::home_dir().map(|home| home.join(rest)))
+        .unwrap_or_else(|| PathBuf::from(path))
 }
 
 /// Write [`STARTER`] to the user config file unless there is one. Returns its

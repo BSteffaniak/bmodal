@@ -75,7 +75,9 @@
           # One hash per git revision in Cargo.lock. After `cargo update` moves
           # an upstream crate, `nix build` reports the new hash to paste here.
           outputHashes = {
-            "bmux_color-0.0.1-alpha.5" = "sha256-e7GgBIn0LTq/wpKXC5vGfS5TmKLZIXL83JUBXd+vkFc=";
+            "bcode_agent_permissions-0.0.1-alpha.1" = "sha256-642RGXM6sj2r7VCvP3cZmjhajZofe0M2Km+INKWx2c8=";
+            "bmux_color-0.0.1-alpha.5" = "sha256-BIPNvnclr5z3lqlEzIq/+ud0N5hIqEIXmtpW2+4ICbk=";
+            "sshenv_vault-0.0.1-alpha.7" = "sha256-6RGhXemmPqJAJXc47H1L9wINLizg+z6mv9cuyUWXwhI=";
             "switchy_async-0.6.0" = "sha256-gowYKpBO3PRkN8/EjH7KLRpQzKyntFC0BB5Lj3ubsZc=";
           };
         };
@@ -179,7 +181,17 @@
             "bmodal"
           ];
           nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.libiconv ];
+          # nixpkgs' cargo setup hook makes the -sys crates link these system
+          # libraries instead of building their vendored copies.
+          buildInputs = with pkgs; [
+            aws-lc
+            libgit2
+            libiconv
+            oniguruma
+            sqlite
+            zlib
+            zstd
+          ];
           # CI runs the workspace tests in the dev shell.
           doCheck = false;
           meta = {
@@ -189,11 +201,16 @@
             mainProgram = "bmodal";
           };
         };
+        # Without the assistant.
+        small = bmodal.overrideAttrs {
+          pname = "bmodal-small";
+          cargoBuildNoDefaultFeatures = true;
+        };
 
       in
       {
         packages = {
-          inherit bmodal;
+          inherit bmodal small;
           default = bmodal;
         };
 

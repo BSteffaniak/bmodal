@@ -76,7 +76,9 @@ async fn dispatch(cli: Cli, offset: output::Offset) -> anyhow::Result<()> {
         let app = App::new(client, config, target, offset)?
             .reloading(options, overrides)
             .remembering(state);
-        return Ok(bmodal_app::run(app).await?);
+        let result = bmodal_app::run(app).await;
+        bmodal_app::shutdown().await;
+        return Ok(result?);
     };
     let context = commands::Context {
         client,

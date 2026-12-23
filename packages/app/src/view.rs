@@ -18,6 +18,7 @@ use crate::panes::{LayoutRow, PaneId};
 use crate::state::{App, Hit, Load, Modal, Tab};
 use crate::ui;
 
+mod assistant;
 pub mod panes;
 
 /// The smallest terminal worth drawing in.
@@ -108,7 +109,7 @@ fn status(app: &App, cx: &mut PaintCx<'_, '_>, area: Rect) {
     }
     let field = match (app.pane, &app.log) {
         (PaneId::Log, Some(log)) => Some(&log.filter),
-        (PaneId::Traceback, _) => None,
+        (PaneId::Traceback | PaneId::Assistant, _) => None,
         _ => Some(&app.screen().filter),
     };
     if let Some(field) = field.filter(|f| app.filtering || !f.is_empty()) {
@@ -190,28 +191,43 @@ fn summary(app: &App) -> String {
     }
 }
 
+/// The actions worth a hint while something is on top.
+const fn modal_hints(modal: &Modal) -> &'static [Action] {
+    use Action as A;
+    match modal {
+        Modal::Confirm {
+            expected: Some(_), ..
+        } => &[A::InputSubmit, A::InputCancel],
+        Modal::Confirm { .. } => &[A::Yes, A::No],
+        Modal::Envs(_) | Modal::Layout(_) | Modal::Models(_) => &[A::Open, A::Back],
+        Modal::Chats(_) => &[A::Open, A::DeleteChat, A::Back],
+        Modal::Help(_) => &[A::Back, A::Down, A::PageDown],
+    }
+}
+
 /// The actions worth a hint now, most useful first.
 const fn hinted(app: &App) -> &'static [Action] {
     use Action as A;
-    match &app.modal {
-        Some(Modal::Confirm {
-            expected: Some(_), ..
-        }) => return &[A::InputSubmit, A::InputCancel],
-        Some(Modal::Confirm { .. }) => return &[A::Yes, A::No],
-        Some(Modal::Envs(_) | Modal::Layout(_)) => return &[A::Open, A::Back],
-        Some(Modal::Help(_)) => return &[A::Back, A::Down, A::PageDown],
-        None => {}
+    if let Some(modal) = &app.modal {
+        return modal_hints(modal);
     }
     if app.filtering {
         return &[A::InputSubmit, A::InputCancel];
     }
-    match app.pane {
+    pane_hints(app.pane)
+}
+
+/// The actions worth a hint in a pane.
+const fn pane_hints(pane: PaneId) -> &'static [Action] {
+    use Action as A;
+    match pane {
         PaneId::Apps => &[
             A::Open,
             A::AppLogs,
             A::Filter,
             A::Window,
             A::Env,
+            A::Assistant,
             A::StopApp,
             A::NextPane,
             A::PaneLayout,
@@ -242,6 +258,7 @@ const fn hinted(app: &App) -> &'static [Action] {
             A::Window,
             A::Refresh,
             A::Env,
+            A::Assistant,
             A::NextPane,
             A::PaneLayout,
             A::Help,
@@ -262,6 +279,7 @@ const fn hinted(app: &App) -> &'static [Action] {
             A::StopContainer,
             A::Copy,
             A::Env,
+            A::Assistant,
             A::NextPane,
             A::Help,
             A::Quit,
@@ -270,6 +288,7 @@ const fn hinted(app: &App) -> &'static [Action] {
             A::Back,
             A::FailureLogs,
             A::Copy,
+            A::Assistant,
             A::Browse,
             A::PaneMaximize,
             A::Help,
@@ -283,7 +302,18 @@ const fn hinted(app: &App) -> &'static [Action] {
             A::Source,
             A::Follow,
             A::Timestamps,
+            A::Assistant,
             A::Help,
+        ],
+        PaneId::Assistant => &[
+            A::AssistantSend,
+            A::AssistantLeave,
+            A::AssistantNew,
+            A::AssistantChats,
+            A::AssistantModel,
+            A::AssistantThinking,
+            A::AssistantClose,
+            A::NextPane,
         ],
     }
 }
@@ -795,6 +825,8 @@ fn modal(app: &mut App, cx: &mut PaintCx<'_, '_>, area: Rect) {
         Some(Modal::Help(_)) => help(app, cx, area),
         Some(Modal::Envs(_)) => envs(app, cx, area),
         Some(Modal::Layout(_)) => layout_menu(app, cx, area),
+        Some(Modal::Models(_)) => menu(app, cx, area, "Model", &assistant::models(app)),
+        Some(Modal::Chats(_)) => menu(app, cx, area, "Conversations", &assistant::chats(app)),
         Some(Modal::Confirm { .. }) => confirm(app, cx, area),
         None => {}
     }
@@ -870,10 +902,15 @@ fn menu(
     let theme = app.theme;
     let bg = color(theme.overlay);
     let height = u16::try_from(rows.len()).unwrap_or(u16::MAX);
-    let rect = ui::center(area, 44, height.saturating_add(2));
+    let widest = rows.iter().map(|(_, text)| ui::width_of(text)).max();
+    let width = widest.unwrap_or(0).saturating_add(6).clamp(44, 76);
+    let rect = ui::center(area, width, height.saturating_add(2));
     let heading = Line::from_spans(vec![Span::styled(title, theme.title().bg(bg))]);
     let inner = ui::panel(cx, rect, &theme, Some(&heading), true, bg);
-    let Some(Modal::Envs(cursor) | Modal::Layout(cursor)) = &mut app.modal else {
+    let Some(
+        Modal::Envs(cursor) | Modal::Layout(cursor) | Modal::Models(cursor) | Modal::Chats(cursor),
+    ) = &mut app.modal
+    else {
         return;
     };
     cursor.height = usize::from(inner.height);
@@ -905,6 +942,7 @@ fn confirm(app: &App, cx: &mut PaintCx<'_, '_>, area: Rect) {
         write,
         expected,
         typed,
+        answer,
     }) = &app.modal
     else {
         return;
@@ -917,7 +955,12 @@ fn confirm(app: &App, cx: &mut PaintCx<'_, '_>, area: Rect) {
         .into_iter()
         .map(|l| plain(l, bold))
         .collect();
-    let details = format!("{} in {}", write.id(), app.env_name());
+    let who = if answer.is_some() {
+        "The assistant asks: "
+    } else {
+        ""
+    };
+    let details = format!("{who}{} in {}", write.id(), app.env_name());
     lines.push(plain(details, theme.muted().bg(bg)));
     lines.push(plain(String::new(), bold));
     for line in ui::wrap(write.consequence(), text_width) {

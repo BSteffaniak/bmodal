@@ -32,6 +32,10 @@ pub enum Scope {
     Containers,
     /// An open log.
     Logs,
+    /// The assistant.
+    Assistant,
+    /// The assistant's earlier conversations.
+    Chats,
     /// Yes/no questions.
     Confirm,
     /// Text boxes.
@@ -40,13 +44,15 @@ pub enum Scope {
 
 impl Scope {
     /// Every scope, in help order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Global,
         Self::Navigation,
         Self::Apps,
         Self::Failures,
         Self::Containers,
         Self::Logs,
+        Self::Assistant,
+        Self::Chats,
         Self::Confirm,
         Self::Input,
     ];
@@ -61,6 +67,8 @@ impl Scope {
             Self::Failures => "failures",
             Self::Containers => "containers",
             Self::Logs => "logs",
+            Self::Assistant => "assistant",
+            Self::Chats => "chats",
             Self::Confirm => "confirm",
             Self::Input => "input",
         }
@@ -122,6 +130,7 @@ actions! {
     Refresh => Global, "refresh", "refresh", "Reload what is on screen", ["r"];
     Copy => Global, "copy", "copy id", "Copy the selection's id (or the log line)", ["y"];
     Browse => Global, "browse", "dashboard", "Open the app in Modal's dashboard", ["o"];
+    Assistant => Global, "assistant", "ask", "Ask the assistant, or close it", ["ctrl+k"];
     Theme => Global, "theme", "theme", "Next theme, for this session", ["shift+t"];
     Back => Global, "back", "back", "Go back, or clear the filter", ["escape", "backspace"];
     NextPane => Global, "next-pane", "pane", "Go to the next pane", ["tab"];
@@ -165,6 +174,20 @@ actions! {
     PreviousError => Logs, "previous-error", "previous error", "Go to the previous traceback", ["shift+n"];
     ScrollLeft => Logs, "scroll-left", "left", "Scroll long lines left", ["h", "left"];
     ScrollRight => Logs, "scroll-right", "right", "Scroll long lines right", ["l", "right"];
+    AssistantSend => Assistant, "send", "send", "Send the message", ["enter"];
+    AssistantLeave => Assistant, "leave", "stop / leave", "Stop the answer, or go back to the lists", ["escape"];
+    AssistantAllow => Assistant, "allow", "allow", "Let it use the tool it asks for", ["ctrl+y"];
+    AssistantDeny => Assistant, "deny", "deny", "Do not let it", ["ctrl+x"];
+    AssistantNew => Assistant, "new", "new", "Start a new conversation", ["ctrl+n"];
+    AssistantChats => Assistant, "chats", "chats", "Open or delete an earlier conversation", ["ctrl+o"];
+    AssistantModel => Assistant, "model", "model", "Choose the model, for this session", ["ctrl+t"];
+    AssistantThinking => Assistant, "thinking", "thinking", "Show or hide the model's reasoning", ["ctrl+r"];
+    AssistantUp => Assistant, "up", "up", "Scroll up", ["up"];
+    AssistantDown => Assistant, "down", "down", "Scroll down", ["down"];
+    AssistantPageUp => Assistant, "page-up", "page up", "Scroll up a page", ["page_up"];
+    AssistantPageDown => Assistant, "page-down", "page down", "Scroll down a page", ["page_down"];
+    AssistantClose => Assistant, "close", "close", "Close the assistant", ["ctrl+k"];
+    DeleteChat => Chats, "delete", "delete", "Delete the conversation, pressed twice", ["x", "delete"];
     Yes => Confirm, "yes", "yes", "Do it", ["y"];
     No => Confirm, "no", "cancel", "Do not", ["n", "escape", "q", "ctrl+c"];
     InputSubmit => Input, "submit", "done", "Finish", ["enter"];

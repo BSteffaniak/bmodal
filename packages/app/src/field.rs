@@ -97,8 +97,9 @@ impl TextField {
         value
     }
 
-    /// Insert text at the cursor (paste).
+    /// Insert text at the cursor (paste). Line breaks become spaces.
     pub fn insert_str(&mut self, s: &str) {
+        let s = s.replace("\r\n", " ").replace(['\n', '\r', '\t'], " ");
         for c in s.chars().filter(|c| !c.is_control()) {
             self.insert(c);
         }

@@ -2,6 +2,10 @@
 //! closed local port and background work never runs, so nothing here can
 //! reach Modal.
 
+use bmodal_assistant_models::{
+    AssistantEvent, ConversationSummary, HostQuery, HostRequest, ModelChoice, Transcript,
+    TranscriptItem, View, Write,
+};
 use bmodal_client::feeds::FailuresEvent;
 use bmodal_client::format::Offset;
 use bmodal_client::logs::{LogLine, LogSource};
@@ -18,7 +22,10 @@ use bmux_tui::frame::Frame;
 use bmux_tui::geometry::{Point, Rect};
 use bmux_tui::paint::PaintCx;
 use bmux_tui_runtime::{Lifecycle, Update};
+use serde_json::Value;
+use tokio::sync::oneshot;
 
+use crate::assistant::Status;
 use crate::msg::Msg;
 use crate::panes::PaneId;
 use crate::state::{App, Modal};
@@ -169,12 +176,12 @@ fn press(app: &mut App, keys: &str) -> Update<Msg> {
             ("enter", ..) => KeyCode::Enter,
             ("esc", ..) => KeyCode::Escape,
             ("tab", ..) => KeyCode::Tab,
-            ("^w", ..) => {
+            (_, Some('^'), Some(c)) => {
                 let ctrl = Modifiers {
                     ctrl: true,
                     ..Modifiers::NONE
                 };
-                let key = KeyStroke::with_modifiers(KeyCode::Char('w'), ctrl);
+                let key = KeyStroke::with_modifiers(KeyCode::Char(c), ctrl);
                 last = app.on_event(&Event::Key(key));
                 continue;
             }
@@ -716,7 +723,8 @@ async fn a_narrow_terminal_shows_one_pane_at_a_time() {
 #[tokio::test]
 async fn every_page_draws_at_any_size() {
     for keys in [
-        "", "2", "3", "l", "?", "e", "X", "tab", "/", "^w", "^w r", "^w o", "^w z",
+        "", "2", "3", "l", "?", "e", "X", "tab", "/", "^w", "^w r", "^w o", "^w z", "^k", "^k ^t",
+        "^k h i",
     ] {
         for (width, height) in [(1, 1), (60, 12), (61, 13), (80, 24), (220, 60)] {
             let mut app = started("", "");
@@ -768,4 +776,280 @@ async fn time_stands_still_when_nothing_moves() {
     assert!(app.is_moving(), "a check shows until it is answered");
     app.on_message(Msg::Apps(app.epoch, Ok(Vec::new())));
     assert!(!app.apps.loading);
+}
+
+/// What a tool asks, and where the answer arrives.
+fn host(
+    app: &mut App,
+    query: HostQuery,
+) -> (Update<Msg>, oneshot::Receiver<Result<Value, String>>) {
+    let (reply, answer) = oneshot::channel();
+    let request = HostRequest { query, reply };
+    let update = app.on_message(Msg::Assistant(AssistantEvent::Host(request)));
+    (update, answer)
+}
+
+fn stop_orders(app: &App) -> HostQuery {
+    HostQuery::Write {
+        epoch: app.epoch,
+        write: Write::StopApp {
+            app_id: "ap-orders".to_owned(),
+            name: "orders".to_owned(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn the_assistant_opens_takes_what_is_typed_and_closes() {
+    let mut app = started("", "dev");
+    let update = press(&mut app, "^k");
+    assert_eq!(update.subscriptions.len(), 1);
+    assert_eq!(app.pane, PaneId::Assistant);
+    assert_shows(&mut app, &["Ask about what you see", "asks you before it"]);
+    // Letters bound elsewhere are text here, and a line break is a space.
+    press(&mut app, "q ? X");
+    app.on_event(&Event::Paste("a\r\nb".to_owned()));
+    assert_eq!(app.assistant.field.value(), "q?Xa b");
+    assert!(app.modal.is_none());
+    // It is sent once there is someone to send it to.
+    press(&mut app, "enter");
+    assert_eq!(app.assistant.waiting.as_deref(), Some("q?Xa b"));
+    assert_shows(&mut app, &["› q?Xa b", "Starting"]);
+    app.on_message(Msg::AssistantAttached(Err("no bcode here".to_owned())));
+    assert_shows(&mut app, &["no bcode here"]);
+    assert_eq!(app.assistant.field.value(), "q?Xa b");
+    assert_eq!(press(&mut app, "enter").subscriptions.len(), 1);
+    press(&mut app, "esc");
+    assert_eq!(app.pane, PaneId::Apps);
+    assert!(app.assistant.open);
+    press(&mut app, "^k ^k");
+    assert!(!app.assistant.open && app.pane == PaneId::Apps);
+}
+
+#[tokio::test]
+async fn what_the_assistant_wants_changed_needs_the_name_typed() {
+    // Even where a yes would do: the question may come up in mid-sentence.
+    let mut app = started("", "dev");
+    press(&mut app, "^k");
+    let query = stop_orders(&app);
+    let (update, mut answer) = host(&mut app, query);
+    assert!(update.commands.is_empty());
+    assert_shows(
+        &mut app,
+        &["Stop app orders?", "The assistant asks", "Type dev"],
+    );
+    for keys in ["y", "enter", "e s enter"] {
+        assert!(press(&mut app, keys).commands.is_empty(), "{keys}");
+        assert!(app.modal.is_some() && answer.try_recv().is_err());
+    }
+    press(&mut app, "^u");
+    assert_eq!(press(&mut app, "d e v enter").commands.len(), 1);
+    assert!(app.modal.is_none());
+}
+
+#[tokio::test]
+async fn the_assistant_hears_that_nothing_was_changed() {
+    let mut app = started("", "dev");
+    let query = stop_orders(&app);
+    let (_, mut answer) = host(&mut app, query);
+    // Another question does not take the place of this one.
+    let query = stop_orders(&app);
+    let (_, second) = host(&mut app, query);
+    assert!(
+        second
+            .await
+            .unwrap()
+            .unwrap_err()
+            .contains("another question")
+    );
+    press(&mut app, "esc");
+    assert!(answer.try_recv().unwrap().unwrap_err().contains("declined"));
+
+    // Nobody waits any more: a yes does nothing.
+    let query = stop_orders(&app);
+    let (_, answer) = host(&mut app, query);
+    drop(answer);
+    assert!(press(&mut app, "d e v enter").commands.is_empty());
+    assert_shows(&mut app, &["the assistant stopped waiting"]);
+
+    // It looked in an environment that is no longer on screen.
+    let query = stop_orders(&app);
+    press(&mut app, "e k enter");
+    let (_, mut answer) = host(&mut app, query);
+    assert!(answer.try_recv().unwrap().unwrap_err().contains("switched"));
+    assert!(app.modal.is_none());
+
+    let mut app = started("read_only = true", "dev");
+    let query = stop_orders(&app);
+    let (_, mut answer) = host(&mut app, query);
+    assert!(
+        answer
+            .try_recv()
+            .unwrap()
+            .unwrap_err()
+            .contains("read-only")
+    );
+    assert!(app.modal.is_none());
+}
+
+#[tokio::test]
+async fn switching_environments_drops_the_question() {
+    let mut app = started("", "dev");
+    let query = stop_orders(&app);
+    let (_, mut answer) = host(&mut app, query);
+    let loaded = Loaded {
+        config: config("[env.dev]\nenvironment = \"main\"\n"),
+        ..Loaded::default()
+    };
+    app.on_message(Msg::Config(Box::new(Ok(loaded))));
+    assert!(app.modal.is_none());
+    assert!(answer.try_recv().unwrap().is_err());
+}
+
+#[tokio::test]
+async fn the_assistant_sees_and_changes_what_is_on_screen() {
+    let mut app = started("", "dev");
+    screen(&mut app);
+    press(&mut app, "^k");
+    let (_, mut answer) = host(&mut app, HostQuery::Screen);
+    let screen = answer.try_recv().unwrap().unwrap();
+    assert_eq!(screen["environment"], "dev");
+    assert_eq!(screen["selected"]["app"], "orders");
+    assert_eq!(screen["rows"].as_array().map(Vec::len), Some(2));
+    assert!(!screen.to_string().contains("as-test"));
+
+    let open = |app: &App, view| HostQuery::Open {
+        epoch: app.epoch,
+        view,
+    };
+    let query = open(&app, View::App("ap-billing".to_owned()));
+    let (_, mut answer) = host(&mut app, query);
+    assert!(answer.try_recv().unwrap().is_ok());
+    assert_eq!(app.selected_app().unwrap().name, "billing");
+    let query = open(&app, View::App("ap-other".to_owned()));
+    let (_, mut answer) = host(&mut app, query);
+    assert!(answer.try_recv().unwrap().is_err());
+    let query = open(&app, View::Failures("ship".to_owned()));
+    host(&mut app, query);
+    assert_eq!(app.screen().filter.value(), "ship");
+    assert_shows(&mut app, &["Failures", "Assistant"]);
+    // The keyboard stays where the user is typing.
+    assert_eq!(app.pane, PaneId::Assistant);
+}
+
+#[tokio::test]
+async fn a_conversation_shows_with_its_questions() {
+    let mut app = started("[assistant]\nmodel = \"acme/large\"\n", "dev");
+    press(&mut app, "^k");
+    let model = |name: &str| ModelChoice {
+        provider: "acme".to_owned(),
+        model: name.to_owned(),
+        label: format!("Acme {name}"),
+        efforts: Vec::new(),
+        input_usd_per_million: None,
+        output_usd_per_million: None,
+    };
+    app.on_message(Msg::Assistant(AssistantEvent::Ready {
+        runtime: "embedded".to_owned(),
+        models: vec![model("small"), model("large")],
+    }));
+    assert_eq!(app.assistant.status, Status::Ready("embedded".to_owned()));
+    assert_shows(&mut app, &["Acme large", "chats"]);
+    press(&mut app, "^t k enter");
+    assert_shows(&mut app, &["Acme small"]);
+
+    let permission = TranscriptItem::Permission {
+        request_id: "p1".to_owned(),
+        tool: "web.fetch".to_owned(),
+        summary: "https://example.com".to_owned(),
+    };
+    let items = vec![
+        TranscriptItem::User {
+            text: "why?".to_owned(),
+        },
+        TranscriptItem::Reasoning {
+            text: "hmm".to_owned(),
+        },
+        TranscriptItem::Tool {
+            name: "bmodal.failed_calls".to_owned(),
+            status: "done".to_owned(),
+            summary: "orders ship".to_owned(),
+            result: None,
+        },
+        TranscriptItem::Assistant {
+            text: "It **ran out** of time".to_owned(),
+            streaming: true,
+        },
+        permission,
+    ];
+    let transcript = Transcript {
+        session_id: "s1".to_owned(),
+        items,
+        turn_active: true,
+        ..Transcript::default()
+    };
+    app.on_message(Msg::Assistant(AssistantEvent::Transcript(transcript)));
+    assert_shows(
+        &mut app,
+        &[
+            "› why?",
+            "✓ failed calls  orders ship",
+            "ran out",
+            "allow",
+            "deny",
+        ],
+    );
+    assert!(!screen(&mut app).contains("hmm"));
+    if std::env::var_os("BM_SHOW").is_some() {
+        println!("{}", screen(&mut app));
+    }
+    press(&mut app, "^r");
+    assert_shows(&mut app, &["hmm"]);
+    // It works on while the pane is closed.
+    assert!(app.is_moving());
+    press(&mut app, "^k");
+    assert!(!app.is_moving() && app.assistant.permission() == Some("p1"));
+}
+
+#[tokio::test]
+async fn deleting_a_conversation_takes_two_presses() {
+    let mut app = started("", "dev");
+    press(&mut app, "^k");
+    let chat = |id: &str| ConversationSummary {
+        session_id: id.to_owned(),
+        title: format!("About {id}"),
+        updated: 1.0,
+    };
+    let chats = vec![chat("one"), chat("two")];
+    app.on_message(Msg::Assistant(AssistantEvent::Conversations(chats)));
+    app.modal = Some(Modal::Chats(crate::state::Cursor::default()));
+    press(&mut app, "x");
+    assert_shows(&mut app, &["x again deletes About one"]);
+    // Moving on forgets the first press.
+    press(&mut app, "j x");
+    assert_shows(&mut app, &["x again deletes About two"]);
+    press(&mut app, "x");
+    assert_eq!(app.assistant.deleting, None);
+}
+
+#[tokio::test]
+async fn the_assistants_settings_apply_as_they_change() {
+    let mut app = started("", "dev");
+    press(&mut app, "^k h i");
+    let reload = |app: &mut App, toml: &str| {
+        let loaded = Loaded {
+            config: config(toml),
+            ..Loaded::default()
+        };
+        app.on_message(Msg::Config(Box::new(Ok(loaded))))
+    };
+    let update = reload(&mut app, "[assistant]\nruntime = \"installed\"\n");
+    assert_eq!(update.subscriptions.len(), 1);
+    assert!(app.assistant.open && app.assistant.field.value() == "hi");
+    let update = reload(&mut app, "[assistant]\ndisabled = true\n");
+    assert_eq!(update.cancelled_subscriptions.len(), 1);
+    screen(&mut app);
+    assert!(!app.assistant.open && app.pane == PaneId::Apps);
+    assert!(press(&mut app, "^k").subscriptions.is_empty());
+    assert_shows(&mut app, &["the assistant is off"]);
 }

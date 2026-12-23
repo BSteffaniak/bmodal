@@ -1,0 +1,22 @@
+[package]
+authors.workspace    = true
+categories           = ["command-line-utilities"]
+description          = "What bmodal and its assistant say to each other"
+edition.workspace    = true
+keywords             = ["modal", "assistant", "tui"]
+license.workspace    = true
+name                 = "bmodal_assistant_models"
+readme.workspace     = true
+repository.workspace = true
+version.workspace    = true
+
+[dependencies]
+bcode_session_bridge_assistant_models = { workspace = true }
+bmodal_client                         = { workspace = true }
+serde_json                            = { workspace = true }
+
+[features]
+fail-on-warnings = [
+    "bcode_session_bridge_assistant_models/fail-on-warnings",
+    "bmodal_client/fail-on-warnings",
+]

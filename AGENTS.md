@@ -25,6 +25,8 @@ neutral names (`example.com`, `orders`, `ap-abcdefghABCDEFGH123456`).
 | `bmodal_proto` | code generated from Modal's `api.proto` | contain anything handwritten beyond its version |
 | `bmodal_client` | requests, retries, rate limits, log assembly, shared formatting | render anything |
 | `bmodal_theme` | palettes and styles | depend on app state |
+| `bmodal_assistant_models` | what the TUI and the assistant say to each other, writes included | depend on Bcode beyond its panel models |
+| `bmodal_assistant` | the assistant's Modal tools, instructions and connection (on `bcode_session_bridge_assistant`) | write to Modal (it asks the TUI) |
 | `bmodal_app` | TUI state, update, views, runtime loop | await network work in `update` (use runtime commands) |
 | `bmodal_cli` | clap, dispatch, scriptable output | contain logic the TUI also needs |
 | `bmodal` | `main()` only | anything else |
@@ -44,6 +46,14 @@ neutral names (`example.com`, `orders`, `ap-abcdefghABCDEFGH123456`).
   push for something, change the feed's one method.
 - Every write goes through `App::ask` (TUI) or `Context::confirm` (CLI):
   read-only refuses it, protected environments need their name typed.
+- What the assistant wants written goes the same way, and always needs the
+  environment's name typed: the question can come up while the user is typing.
+  Its tools find what they change in the environment on screen, never by an
+  id alone, so that the user confirms it for the right one.
+- The assistant is optional: everything builds and passes its tests with
+  `--no-default-features`, with `assistant` (an installed Bcode) and with
+  `embedded-bcode` (the default). What differs is behind
+  `bmodal_app::assistant::Backend`.
 - NEVER test a write against a real workspace. Tests use a closed local port.
 - Views are pure functions of `App`; layout facts written back (visible rows,
   click regions) are the only exception.
@@ -53,8 +63,12 @@ neutral names (`example.com`, `orders`, `ap-abcdefghABCDEFGH123456`).
 
 ## Upstream Crates (REQUIRED)
 
-`bmux_*` follows its git `master` branch (`Cargo.lock` pins the revision;
-`cargo update -p <crate>` moves it). Generic TUI improvements belong there.
+`bmux_*` and `bcode_*` follow their git `master` branches (`Cargo.lock` pins
+the revisions; `cargo update -p <crate>` moves them). Generic TUI improvements
+belong in bmux, what any application's assistant needs in bcode.
+`[patch.crates-io]` holds the entries of bcode's own section that this build
+uses, because patches do not propagate; copy one over when the build says a
+package is missing.
 NEVER commit, stash, or reset in upstream repositories.
 
 ## Code Conventions (REQUIRED)
@@ -75,7 +89,8 @@ Every crate root starts with:
 ## Required Checks
 
 1. `cargo clippy --workspace --all-targets -- -D warnings`
-2. `cargo nextest run --workspace --no-fail-fast`
+2. `cargo nextest run --workspace --no-fail-fast`, and the same with
+   `--no-default-features`
 3. `cargo fmt --all -- --check` and `taplo fmt --check`
 4. `bash scripts/check-workspace-dependencies.sh`
 
