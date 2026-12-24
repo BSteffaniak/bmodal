@@ -2,20 +2,12 @@
 db-path = "~/.cargo/advisory-db"
 # No fixed release fits what depends on these; revisit when Bcode is bumped.
 ignore = [
-    # From `age`, which Bcode's vault for provider sign-ins uses.
-    { id = "RUSTSEC-2023-0071", reason = "timing leak; keys are only used locally to open the user's own vault, so there is no remote oracle" },
+    # From `age`, which Bcode's vault for provider sign-ins uses, and Bcode's auth broker.
+    { id = "RUSTSEC-2023-0071", reason = "timing leak; the vault's keys are only used locally, and the broker signs only for a user who set one up" },
     { id = "RUSTSEC-2026-0387", reason = "timing leak; as above" },
     { id = "RUSTSEC-2026-0620", reason = "4.x only selects the affected AVX-512 backend on nightly compilers; the flake pins stable" },
     # From the Bcode built in for the assistant.
     { id = "RUSTSEC-2026-0187", reason = "lopdf: Bcode's document plugin, which bmodal's agent profile gives no tools of" },
-    # From aws-smithy-http-client, compiled for Bcode's Bedrock provider only.
-    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.101: only a user who chose Bedrock connects through it, to AWS" },
-    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.101; as above" },
-    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.101; as above, and no revocation lists are loaded" },
-    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.101; as above" },
-    { id = "RUSTSEC-2026-0346", reason = "rustls 0.21; as above, and session values are not logged" },
-    { id = "RUSTSEC-2026-0349", reason = "rustls 0.21; as above" },
-    { id = "RUSTSEC-2026-0258", reason = "h2 0.3; as above" },
     # From ruff_db (Bcode's shell plugin), which reads only the archive compiled into it.
     { id = "RUSTSEC-2026-0367", reason = "zip 8: no other archive is opened with it" },
     { id = "RUSTSEC-2026-0368", reason = "zip 8: no other archive is opened with it" },
@@ -25,9 +17,6 @@ ignore = [
     { id = "RUSTSEC-2026-0546", reason = "zip 8: no other archive is opened with it" },
     { id = "RUSTSEC-2026-0547", reason = "zip 8: no other archive is opened with it" },
     { id = "RUSTSEC-2026-0548", reason = "zip 8: no other archive is opened with it" },
-    # Others.
-    { id = "RUSTSEC-2026-0459", reason = "SQLite: Bcode opens only its own databases, in the user's state directory" },
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, with no known flaw; only Bcode uses it" },
 ]
 version = 2
 
